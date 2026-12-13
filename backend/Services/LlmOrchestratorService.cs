@@ -141,7 +141,8 @@ public class LlmOrchestratorService
         ChatSession session,
         List<PersonaCharacter> sessionPersonas,
         SendChatMessageRequest request,
-        Func<string, PersonaMemoryFact, Task<PersonaMemoryFact?>> onNewMemoryFactAsync)
+        Func<string, PersonaMemoryFact, Task<PersonaMemoryFact?>> onNewMemoryFactAsync,
+        IReadOnlyDictionary<string, List<ChatSession>>? recentOtherSessionsByPersona = null)
     {
         var (provider, model, apiKey, autoSwitchNote) = ResolveProviderAndModel(
             request.Provider, request.Model, request.ApiKeyOverride);
@@ -214,6 +215,8 @@ public class LlmOrchestratorService
         var newlyLearnedFacts = new List<PersonaMemoryFact>();
         var turnErrors = new List<ChatTurnError>();
         var successfulAssistantReplies = 0;
+        var personasWithFactInTurn = new HashSet<string>();
+        var publicGroupFactsInTurn = new List<(string SpeakerId, string FactText)>();
 
         // Clean any legacy error messages that may have been persisted previously
         session.Messages.RemoveAll(m => m.HasError || (m.Content != null && m.Content.StartsWith("[LLM Connection Error")));
@@ -225,7 +228,16 @@ public class LlmOrchestratorService
         foreach (var speaker in respondingPersonas)
         {
             var sw = Stopwatch.StartNew();
-            var chatPrompt = BuildChatTurnPrompt(session, speaker, sessionPersonas, effectiveTargetMsg, explicitReplyTarget);
+            List<ChatSession>? speakerOtherSessions = null;
+            recentOtherSessionsByPersona?.TryGetValue(speaker.Id, out speakerOtherSessions);
+
+            var chatPrompt = BuildChatTurnPrompt(
+                session,
+                speaker,
+                sessionPersonas,
+                effectiveTargetMsg,
+                explicitReplyTarget,
+                speakerOtherSessions);
 
             var replySenderLabel = effectiveTargetMsg == null
                 ? null
@@ -271,6 +283,7 @@ public class LlmOrchestratorService
 
                 if (!string.IsNullOrWhiteSpace(newFactText))
                 {
+                    var roomProvenanceLabel = BuildRoomProvenanceLabel(session, speaker.Id);
                     var factCandidate = new PersonaMemoryFact
                     {
                         Id = Guid.NewGuid().ToString("N")[..10],
@@ -280,6 +293,7 @@ public class LlmOrchestratorService
                         // Only 1-on-1 disclosures or explicitly sensitive facts are marked confidential
                         IsConfidential = isConfidential,
                         SourceMode = session.IsGroupChat ? "group" : "1on1",
+                        SourceContextLabel = roomProvenanceLabel,
                         SourceSessionId = session.Id,
                         CreatedAtUtc = DateTime.UtcNow
                     };
@@ -294,6 +308,12 @@ public class LlmOrchestratorService
                             session.MemoryFacts.Add(savedFact);
                         }
                         newlyLearnedFacts.Add(savedFact);
+                        personasWithFactInTurn.Add(speaker.Id);
+
+                        if (session.IsGroupChat && !savedFact.IsConfidential)
+                        {
+                            publicGroupFactsInTurn.Add((speaker.Id, savedFact.Fact));
+                        }
                     }
                 }
             }
@@ -312,6 +332,42 @@ public class LlmOrchestratorService
                     Model = model,
                     ErrorMessage = FormatCleanLlmError(provider, model, ex.Message)
                 });
+            }
+        }
+
+        // Propagate public group memories to co-present group witnesses who did not extract their own fact in this turn
+        if (session.IsGroupChat && publicGroupFactsInTurn.Count > 0)
+        {
+            foreach (var witness in sessionPersonas)
+            {
+                if (personasWithFactInTurn.Contains(witness.Id))
+                {
+                    continue;
+                }
+
+                var witnessProvenanceLabel = BuildRoomProvenanceLabel(session, witness.Id);
+                foreach (var (sourceSpeakerId, factText) in publicGroupFactsInTurn)
+                {
+                    if (sourceSpeakerId == witness.Id)
+                    {
+                        continue;
+                    }
+
+                    var witnessFactCandidate = new PersonaMemoryFact
+                    {
+                        Id = Guid.NewGuid().ToString("N")[..10],
+                        PersonaId = witness.Id,
+                        PersonaName = witness.Name,
+                        Fact = factText,
+                        IsConfidential = false,
+                        SourceMode = "group",
+                        SourceContextLabel = witnessProvenanceLabel,
+                        SourceSessionId = session.Id,
+                        CreatedAtUtc = DateTime.UtcNow
+                    };
+
+                    await onNewMemoryFactAsync(witness.Id, witnessFactCandidate);
+                }
             }
         }
 
@@ -366,7 +422,12 @@ public class LlmOrchestratorService
                     var firstLine = msg.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? msg;
                     if (code == "429" || status == "RESOURCE_EXHAUSTED")
                     {
-                        return $"{provider} Quota Exceeded (429) for model '{model}': {firstLine} Tip: Switch model in Settings (e.g., gemini-3.5-flash-lite) or use Local Ollama.";
+                        return $"{provider} Quota Exceeded (429) for model '{model}': {firstLine} Tip: Switch model in Settings (e.g., gemini-3.5-flash-lite or gemini-3.1-flash-lite).";
+                    }
+
+                    if (code == "503" || status == "UNAVAILABLE")
+                    {
+                        return $"{provider} High Demand (503) on '{model}': {firstLine} Tip: Switch to a faster tier in Model Settings (e.g., gemini-3.5-flash-lite or gemini-3.1-flash-lite).";
                     }
 
                     return $"{provider} API Error ({code} {status}): {firstLine}";
@@ -537,7 +598,8 @@ public class LlmOrchestratorService
         PersonaCharacter speaker,
         List<PersonaCharacter> allParticipants,
         ChatMessage? targetMessage = null,
-        ChatMessage? quotedMessage = null)
+        ChatMessage? quotedMessage = null,
+        List<ChatSession>? recentOtherSessions = null)
     {
         var isGroup = allParticipants.Count > 1;
         var otherParticipants = allParticipants
@@ -567,7 +629,8 @@ public class LlmOrchestratorService
         {
             foreach (var f in confidentialFacts)
             {
-                confidentialSb.AppendLine($"- [CONFIDENTIAL 1-ON-1 SECRET] {f.Fact}");
+                var provenance = FormatFactProvenanceTag(f);
+                confidentialSb.AppendLine($"- [CONFIDENTIAL 1-ON-1 SECRET | {provenance}] {f.Fact}");
             }
         }
 
@@ -580,9 +643,12 @@ public class LlmOrchestratorService
         {
             foreach (var f in generalFacts)
             {
-                generalSb.AppendLine($"- {f.Fact}");
+                var provenance = FormatFactProvenanceTag(f);
+                generalSb.AppendLine($"- [{provenance}] {f.Fact}");
             }
         }
+
+        var crossSessionContextBlock = BuildCrossSessionContextBlock(session, speaker, recentOtherSessions);
 
         var summaryBlock = string.IsNullOrWhiteSpace(session.RollingSummary)
             ? "(Conversation started recently; see recent window below.)"
@@ -644,13 +710,118 @@ public class LlmOrchestratorService
                 .Replace("{{PARTICIPANTS_LIST}}", participantsList)
                 .Replace("{{CONFIDENTIAL_MEMORIES_BLOCK}}", confidentialSb.ToString().TrimEnd())
                 .Replace("{{GENERAL_MEMORIES_BLOCK}}", generalSb.ToString().TrimEnd())
+                .Replace("{{CROSS_SESSION_CONTEXT_BLOCK}}", crossSessionContextBlock)
                 .Replace("{{SESSION_SUMMARY_BLOCK}}", summaryBlock)
                 .Replace("{{RECENT_MESSAGES_BLOCK}}", recentSb.ToString().TrimEnd())
                 .Replace("{{LATEST_USER_MESSAGE}}", latestBlock)
                 .Trim();
         }
 
-        return $"{roomModeLabel}\n{recentSb}\n{latestBlock}";
+        return $"{roomModeLabel}\n{crossSessionContextBlock}\n{recentSb}\n{latestBlock}";
+    }
+
+    private static string BuildRoomProvenanceLabel(ChatSession session, string forPersonaId)
+    {
+        if (!session.IsGroupChat)
+        {
+            return "Private 1-on-1 with User";
+        }
+
+        var coPersonas = session.Participants
+            .Where(p => p.PersonaId != forPersonaId && !string.IsNullOrWhiteSpace(p.Name))
+            .Select(p => p.Name)
+            .ToList();
+
+        return coPersonas.Count > 0
+            ? $"Group Chat with {string.Join(", ", coPersonas)}"
+            : "Group Chat";
+    }
+
+    private static string FormatFactProvenanceTag(PersonaMemoryFact fact)
+    {
+        if (!string.IsNullOrWhiteSpace(fact.SourceContextLabel))
+        {
+            return fact.SourceContextLabel;
+        }
+
+        return string.Equals(fact.SourceMode, "group", StringComparison.OrdinalIgnoreCase)
+            ? "Past Group Chat"
+            : "Private 1-on-1 with User";
+    }
+
+    private static string BuildCrossSessionContextBlock(
+        ChatSession currentSession,
+        PersonaCharacter speaker,
+        List<ChatSession>? recentOtherSessions)
+    {
+        if (recentOtherSessions == null || recentOtherSessions.Count == 0)
+        {
+            return "- (No other recent conversations recorded for you yet.)";
+        }
+
+        var sb = new StringBuilder();
+        var sessionIndex = 0;
+
+        foreach (var other in recentOtherSessions.Take(3))
+        {
+            if (other.Messages == null || other.Messages.Count == 0)
+            {
+                continue;
+            }
+
+            if (other.IsGroupChat)
+            {
+                var coNames = other.Participants
+                    .Where(p => p.PersonaId != speaker.Id && !string.IsNullOrWhiteSpace(p.Name))
+                    .Select(p => p.Name)
+                    .ToList();
+                var coList = coNames.Count > 0 ? string.Join(", ", coNames) : "Other Personas";
+                sb.AppendLine($"### [Recent Group Conversation: \"{other.Title}\" | Co-Participants with You & User: {coList}]");
+            }
+            else if (currentSession.IsGroupChat)
+            {
+                sb.AppendLine($"### [Earlier Private 1-on-1 Conversation Between Only You & User: \"{other.Title}\" — CONFIDENTIAL IN GROUP: Never expose private 1-on-1 secrets from here to other group members]");
+            }
+            else
+            {
+                sb.AppendLine($"### [Earlier Private 1-on-1 Conversation Between You & User: \"{other.Title}\"]");
+            }
+
+            if (!string.IsNullOrWhiteSpace(other.RollingSummary))
+            {
+                sb.AppendLine($"- **Earlier Summary:** {other.RollingSummary}");
+            }
+
+            var recentTake = sessionIndex == 0 ? 8 : 4;
+            var unsummarized = other.Messages
+                .Skip(Math.Max(0, other.SummarizedUpToIndex))
+                .Where(m => !m.HasError)
+                .ToList();
+            var excerptMessages = unsummarized.Count > 0
+                ? unsummarized.TakeLast(recentTake).ToList()
+                : other.Messages.Where(m => !m.HasError).TakeLast(recentTake).ToList();
+
+            foreach (var msg in excerptMessages)
+            {
+                var sender = msg.Role == "user" ? "User" : (msg.PersonaName ?? "Persona");
+                var preview = TruncatePreview(msg.Content, 240);
+                if (!string.IsNullOrWhiteSpace(msg.ReplyToSenderName))
+                {
+                    sb.AppendLine($"  - [{sender} -> {msg.ReplyToSenderName}]: {preview}");
+                }
+                else
+                {
+                    sb.AppendLine($"  - [{sender}]: {preview}");
+                }
+            }
+
+            sessionIndex++;
+        }
+
+        var result = sb.ToString().TrimEnd();
+        return string.IsNullOrWhiteSpace(result)
+            ? "- (No other recent conversations recorded for you yet.)"
+            : result;
     }
 
     private static string TruncatePreview(string? text, int maxLen = 90)

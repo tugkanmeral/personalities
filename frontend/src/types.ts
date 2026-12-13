@@ -56,6 +56,7 @@ export interface PersonaMemoryFact {
   fact: string;
   isConfidential: boolean;
   sourceMode: '1on1' | 'group' | string;
+  sourceContextLabel?: string;
   sourceSessionId: string;
   createdAtUtc: string;
 }

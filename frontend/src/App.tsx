@@ -103,6 +103,33 @@ const PRESET_QUESTIONS = [
   },
 ];
 
+const GEMINI_MODEL_TIERS = [
+  {
+    id: 'gemini-3-flash-preview',
+    name: 'Gemini 3 Flash Preview',
+    tierBadge: 'High Quality • Higher Cost',
+    badgeClass: 'bg-purple-500/20 text-purple-300 border-purple-500/40',
+    description:
+      'Highest reasoning depth, nuanced persona consistency, and complex group-chat awareness (higher token cost).',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    name: 'Gemini 3.5 Flash-Lite',
+    tierBadge: 'Balanced • Reliable',
+    badgeClass: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
+    description:
+      'Strong balance of persona fidelity, low latency, and moderate cost for everyday Arena & Chat sessions.',
+  },
+  {
+    id: 'gemini-3.1-flash-lite',
+    name: 'Gemini 3.1 Flash-Lite',
+    tierBadge: 'Best Price / Performance',
+    badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+    description:
+      'Lowest cost and fastest response speed (~700ms). Ideal for long chats, rapid iteration, and avoiding 503 spikes.',
+  },
+];
+
 export function App() {
   const [activeTab, setActiveTab] = useState<'arena' | 'chat' | 'studio'>('arena');
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
@@ -112,7 +139,9 @@ export function App() {
 
   // LLM Provider & Model State
   const [provider, setProvider] = useState<'Gemini' | 'Ollama'>('Ollama');
-  const [geminiModel, setGeminiModel] = useState('gemini-3.5-flash');
+  const [geminiModel, setGeminiModel] = useState<string>(
+    () => localStorage.getItem('personalab_gemini_model') || 'gemini-3.5-flash-lite'
+  );
   const [ollamaModel, setOllamaModel] = useState('hf.co/inclusionAI/Ling-3.0-tiny-GGUF:Q4_K_M');
   const [apiKeyOverride, setApiKeyOverride] = useState<string>(
     () => localStorage.getItem('personalab_gemini_key') || ''
@@ -176,7 +205,9 @@ export function App() {
         ) {
           setOllamaModel(st.ollamaAvailableModels[0]);
         }
-        if (st.geminiDefaultModel) setGeminiModel(st.geminiDefaultModel);
+        if (st.geminiDefaultModel && !localStorage.getItem('personalab_gemini_model')) {
+          setGeminiModel(st.geminiDefaultModel);
+        }
       }
 
       if (catalogRes.ok) {
@@ -2025,7 +2056,7 @@ export function App() {
                                       ) : (
                                         <>
                                           <Globe className="w-3 h-3" />
-                                          General Memory ({f.sourceMode})
+                                          General Memory ({f.sourceContextLabel || f.sourceMode})
                                         </>
                                       )}
                                     </span>
@@ -3021,14 +3052,72 @@ export function App() {
               </div>
 
               <div>
-                <label className="block font-semibold text-slate-300 mb-1">
-                  Google Gemini Model
-                </label>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block font-semibold text-slate-300">
+                    Google Gemini Model (Select 1 Tier)
+                  </label>
+                  <span className="text-[11px] text-slate-400">
+                    Active: <code className="text-indigo-300">{geminiModel}</code>
+                  </span>
+                </div>
+
+                <div className="space-y-2 mb-2.5">
+                  {GEMINI_MODEL_TIERS.map((tier) => {
+                    const isChecked = geminiModel === tier.id;
+                    return (
+                      <label
+                        key={tier.id}
+                        onClick={() => {
+                          setGeminiModel(tier.id);
+                          localStorage.setItem('personalab_gemini_model', tier.id);
+                        }}
+                        className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${
+                          isChecked
+                            ? 'bg-indigo-950/50 border-indigo-500 shadow-sm'
+                            : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => {
+                            setGeminiModel(tier.id);
+                            localStorage.setItem('personalab_gemini_model', tier.id);
+                          }}
+                          className="mt-1 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-500 accent-indigo-500 cursor-pointer shrink-0"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-100 text-xs">
+                              {tier.name}{' '}
+                              <code className="text-[10px] text-slate-400 font-normal">
+                                ({tier.id})
+                              </code>
+                            </span>
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${tier.badgeClass}`}
+                            >
+                              {tier.tierBadge}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                            {tier.description}
+                          </p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+
                 <input
                   type="text"
                   value={geminiModel}
-                  onChange={(e) => setGeminiModel(e.target.value)}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-sm"
+                  onChange={(e) => {
+                    setGeminiModel(e.target.value);
+                    localStorage.setItem('personalab_gemini_model', e.target.value);
+                  }}
+                  placeholder="Or enter a custom Gemini model ID..."
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-xs text-slate-300"
                 />
               </div>
 
@@ -3100,11 +3189,25 @@ export function App() {
               </p>
 
               <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.1-flash-lite' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGeminiModel('gemini-3.1-flash-lite');
+                      localStorage.setItem('personalab_gemini_model', 'gemini-3.1-flash-lite');
+                      setChatToastWarnings([]);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                  >
+                    Switch to gemini-3.1-flash-lite
+                  </button>
+                )}
                 {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.5-flash-lite' && (
                   <button
                     type="button"
                     onClick={() => {
                       setGeminiModel('gemini-3.5-flash-lite');
+                      localStorage.setItem('personalab_gemini_model', 'gemini-3.5-flash-lite');
                       setChatToastWarnings([]);
                     }}
                     className="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 font-semibold text-[11px] transition"

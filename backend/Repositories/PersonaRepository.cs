@@ -9,7 +9,7 @@ namespace Personalities.Api.Repositories;
 
 public class PersonaRepository
 {
-    private const int MaxMemoryFactsPerPersona = 15;
+    private const int MaxMemoryFactsPerPersona = 20;
 
     private readonly MongoDbSettings _settings;
     private readonly PersonaCompilerService _compiler;
@@ -431,6 +431,66 @@ public class PersonaRepository
         }
 
         return list;
+    }
+
+    /// <summary>
+    /// Retrieves the most recent other chat sessions that a persona participated in (excluding the active session)
+    /// using the compound multikey index ix_chatSessions_participant_updatedAtUtc_desc (ESR: Equality + Sort).
+    /// </summary>
+    public async Task<List<ChatSession>> GetRecentOtherChatSessionsAsync(
+        string personaId,
+        string excludeSessionId,
+        int maxSessions = 3)
+    {
+        if (string.IsNullOrWhiteSpace(personaId) || maxSessions <= 0)
+        {
+            return new List<ChatSession>();
+        }
+
+        List<ChatSession> candidates;
+        if (await EnsureStorageReadyAsync() && _chatSessionsCollection != null)
+        {
+            // Uses compound multikey index: ix_chatSessions_participant_updatedAtUtc_desc
+            // ESR Rule: Equality on ParticipantPersonaIds, Sort on UpdatedAtUtc (-1), bounded Limit
+            var filter = Builders<ChatSession>.Filter.AnyEq(x => x.ParticipantPersonaIds, personaId);
+            candidates = await _chatSessionsCollection
+                .Find(filter)
+                .SortByDescending(x => x.UpdatedAtUtc)
+                .Limit(maxSessions + 4)
+                .ToListAsync();
+        }
+        else
+        {
+            var allSessions = await LoadChatFallbackFileAsync();
+            candidates = allSessions
+                .Where(s => s.ParticipantPersonaIds.Contains(personaId))
+                .OrderByDescending(s => s.UpdatedAtUtc)
+                .Take(maxSessions + 4)
+                .ToList();
+        }
+
+        var result = new List<ChatSession>(maxSessions);
+        foreach (var s in candidates)
+        {
+            if (s.Id == excludeSessionId)
+            {
+                continue;
+            }
+
+            s.Messages?.RemoveAll(m => m.HasError || (m.Content != null && m.Content.StartsWith("[LLM Connection Error")));
+            if (s.Messages == null || s.Messages.Count == 0)
+            {
+                continue;
+            }
+
+            result.Add(s);
+            if (result.Count >= maxSessions)
+            {
+                break;
+            }
+        }
+
+        return result;
     }
 
     public async Task<ChatSession?> GetChatSessionByIdAsync(string id)

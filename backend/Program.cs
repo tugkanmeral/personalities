@@ -239,6 +239,15 @@ app.MapPost("/api/chat/sessions/{id}/messages", async (
         return Results.BadRequest(new { error = "Participating personas no longer exist." });
     }
 
+    // Fetch each participating persona's recent other sessions (indexed by ix_chatSessions_participant_updatedAtUtc_desc)
+    var recentSessionsTasks = orderedPersonas.Select(async p =>
+    {
+        var otherSessions = await repo.GetRecentOtherChatSessionsAsync(p.Id, session.Id, maxSessions: 3);
+        return (PersonaId: p.Id, Sessions: otherSessions);
+    });
+    var recentSessionsResults = await Task.WhenAll(recentSessionsTasks);
+    var recentOtherSessionsByPersona = recentSessionsResults.ToDictionary(x => x.PersonaId, x => x.Sessions);
+
     var turnResponse = await orchestrator.ProcessChatTurnAsync(
         session,
         orderedPersonas,
@@ -257,7 +266,8 @@ app.MapPost("/api/chat/sessions/{id}/messages", async (
                 }
             }
             return savedFact;
-        });
+        },
+        recentOtherSessionsByPersona);
 
     await repo.SaveChatSessionAsync(turnResponse.Session);
     return Results.Ok(turnResponse);

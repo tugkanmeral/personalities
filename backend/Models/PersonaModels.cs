@@ -142,6 +142,11 @@ public class PersonaMemoryFact
     /// </summary>
     public string SourceMode { get; set; } = "1on1";
 
+    /// <summary>
+    /// Human-readable room and co-participant provenance (e.g., "Group Chat with Maya Lin" or "Private 1-on-1 with User").
+    /// </summary>
+    public string SourceContextLabel { get; set; } = string.Empty;
+
     public string SourceSessionId { get; set; } = string.Empty;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 }
