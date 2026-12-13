@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.Options;
+using MongoDB.Bson;
+using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Driver;
 using Personalities.Api.Configuration;
 using Personalities.Api.Models;
@@ -385,6 +387,353 @@ public class PersonaRepository
     }
 
     // ================= CHAT SESSIONS REPOSITORY METHODS =================
+
+    [BsonIgnoreExtraElements]
+    private sealed class ProjectedChatMessagesPage
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = string.Empty;
+
+        public int TotalCount { get; set; }
+        public int StartIndex { get; set; }
+        public List<ChatMessage> Messages { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Creates a lightweight paginated HTTP view of a full in-memory ChatSession containing only the latest <paramref name="limit"/> messages.
+    /// </summary>
+    public static ChatSession CreatePaginatedSessionView(ChatSession source, int limit = 10)
+    {
+        var safeLimit = Math.Clamp(limit, 1, 100);
+        var cleanMessages = (source.Messages ?? new List<ChatMessage>())
+            .Where(m => !m.HasError && (m.Content == null || !m.Content.StartsWith("[LLM Connection Error")))
+            .ToList();
+
+        var total = cleanMessages.Count;
+        var startIndex = Math.Max(0, total - safeLimit);
+        var pageMessages = cleanMessages.Skip(startIndex).ToList();
+
+        var metrics = source.ContextMetrics ?? new ChatContextMetrics();
+        metrics.TotalMessageCount = total;
+
+        return new ChatSession
+        {
+            Id = source.Id,
+            Title = source.Title,
+            IsGroupChat = source.IsGroupChat,
+            ParticipantPersonaIds = source.ParticipantPersonaIds,
+            Participants = source.Participants,
+            RollingSummary = source.RollingSummary,
+            SummarizedUpToIndex = source.SummarizedUpToIndex,
+            CompactionTokensSpent = source.CompactionTokensSpent,
+            MemoryFacts = source.MemoryFacts,
+            Messages = pageMessages,
+            ContextMetrics = metrics,
+            CreatedAtUtc = source.CreatedAtUtc,
+            UpdatedAtUtc = source.UpdatedAtUtc,
+            MessagesStartIndex = startIndex,
+            HasMoreMessages = startIndex > 0,
+            TotalMessagesCount = total
+        };
+    }
+
+    /// <summary>
+    /// Lists chat session summaries sorted by UpdatedAtUtc descending WITHOUT transferring message arrays.
+    /// Uses ix_chatSessions_participant_updatedAtUtc_desc (with personaId) or ix_chatSessions_updatedAtUtc_desc.
+    /// </summary>
+    public async Task<List<ChatSession>> GetChatSessionsSummaryAsync(string? personaId = null)
+    {
+        if (await EnsureStorageReadyAsync() && _chatSessionsCollection != null)
+        {
+            FilterDefinition<ChatSession> filter;
+            if (!string.IsNullOrWhiteSpace(personaId))
+            {
+                // Uses compound multikey index: ix_chatSessions_participant_updatedAtUtc_desc (ESR: Equality + Sort)
+                filter = Builders<ChatSession>.Filter.AnyEq(x => x.ParticipantPersonaIds, personaId);
+            }
+            else
+            {
+                // Uses ix_chatSessions_updatedAtUtc_desc (Sort)
+                filter = FilterDefinition<ChatSession>.Empty;
+            }
+
+            var addCountStage = new BsonDocument("$addFields", new BsonDocument
+            {
+                {
+                    "ContextMetrics.TotalMessageCount",
+                    new BsonDocument("$size", new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }))
+                }
+            });
+            var excludeMessagesStage = new BsonDocument("$project", new BsonDocument("Messages", 0));
+
+            var list = await _chatSessionsCollection
+                .Aggregate()
+                .Match(filter)
+                .SortByDescending(x => x.UpdatedAtUtc)
+                .AppendStage<ChatSession>(addCountStage)
+                .AppendStage<ChatSession>(excludeMessagesStage)
+                .ToListAsync();
+
+            foreach (var s in list)
+            {
+                var total = s.ContextMetrics?.TotalMessageCount ?? 0;
+                s.Messages = new List<ChatMessage>();
+                s.TotalMessagesCount = total;
+                s.MessagesStartIndex = total;
+                s.HasMoreMessages = total > 0;
+            }
+
+            return list;
+        }
+
+        var sessions = await LoadChatFallbackFileAsync();
+        if (!string.IsNullOrWhiteSpace(personaId))
+        {
+            sessions = sessions
+                .Where(s => s.ParticipantPersonaIds.Contains(personaId))
+                .ToList();
+        }
+
+        return sessions
+            .OrderByDescending(s => s.UpdatedAtUtc)
+            .Select(s =>
+            {
+                var cleanCount = (s.Messages ?? new List<ChatMessage>())
+                    .Count(m => !m.HasError && (m.Content == null || !m.Content.StartsWith("[LLM Connection Error")));
+                var metrics = s.ContextMetrics ?? new ChatContextMetrics();
+                metrics.TotalMessageCount = cleanCount;
+
+                return new ChatSession
+                {
+                    Id = s.Id,
+                    Title = s.Title,
+                    IsGroupChat = s.IsGroupChat,
+                    ParticipantPersonaIds = s.ParticipantPersonaIds,
+                    Participants = s.Participants,
+                    RollingSummary = s.RollingSummary,
+                    SummarizedUpToIndex = s.SummarizedUpToIndex,
+                    CompactionTokensSpent = s.CompactionTokensSpent,
+                    MemoryFacts = s.MemoryFacts,
+                    Messages = new List<ChatMessage>(),
+                    ContextMetrics = metrics,
+                    CreatedAtUtc = s.CreatedAtUtc,
+                    UpdatedAtUtc = s.UpdatedAtUtc,
+                    MessagesStartIndex = cleanCount,
+                    HasMoreMessages = cleanCount > 0,
+                    TotalMessagesCount = cleanCount
+                };
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// Retrieves a chat session by ID along with only its latest <paramref name="limit"/> messages (default 10),
+    /// using the built-in _id_ unique index and server-side $slice projection.
+    /// </summary>
+    public async Task<ChatSession?> GetChatSessionPaginatedAsync(string id, int limit = 10)
+    {
+        var safeLimit = Math.Clamp(limit, 1, 100);
+
+        if (await EnsureStorageReadyAsync() && _chatSessionsCollection != null)
+        {
+            // Uses built-in _id_ unique index
+            var addCountStage = new BsonDocument("$addFields", new BsonDocument
+            {
+                {
+                    "ContextMetrics.TotalMessageCount",
+                    new BsonDocument("$size", new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }))
+                }
+            });
+            var sliceLatestStage = new BsonDocument("$addFields", new BsonDocument
+            {
+                {
+                    "Messages",
+                    new BsonDocument("$slice", new BsonArray
+                    {
+                        new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }),
+                        -safeLimit
+                    })
+                }
+            });
+
+            var session = await _chatSessionsCollection
+                .Aggregate()
+                .Match(x => x.Id == id)
+                .AppendStage<ChatSession>(addCountStage)
+                .AppendStage<ChatSession>(sliceLatestStage)
+                .FirstOrDefaultAsync();
+
+            if (session == null)
+            {
+                return null;
+            }
+
+            session.Messages?.RemoveAll(m => m.HasError || (m.Content != null && m.Content.StartsWith("[LLM Connection Error")));
+            var loadedCount = session.Messages?.Count ?? 0;
+            var total = Math.Max(loadedCount, session.ContextMetrics?.TotalMessageCount ?? loadedCount);
+            var startIndex = Math.Max(0, total - loadedCount);
+
+            session.TotalMessagesCount = total;
+            session.MessagesStartIndex = startIndex;
+            session.HasMoreMessages = startIndex > 0;
+            return session;
+        }
+
+        var fallbackSession = await GetChatSessionByIdAsync(id);
+        return fallbackSession == null ? null : CreatePaginatedSessionView(fallbackSession, safeLimit);
+    }
+
+    /// <summary>
+    /// Fetches an older page of messages for a chat session before a cursor message ID or message index,
+    /// using the built-in _id_ unique index and server-side array slicing.
+    /// </summary>
+    public async Task<ChatMessagesPageResponse?> GetChatMessagesPageAsync(
+        string id,
+        int limit = 10,
+        int? beforeIndex = null,
+        string? beforeMessageId = null)
+    {
+        var safeLimit = Math.Clamp(limit, 1, 100);
+
+        if (await EnsureStorageReadyAsync() && _chatSessionsCollection != null)
+        {
+            // Uses built-in _id_ unique index
+            var stage1 = new BsonDocument("$addFields", new BsonDocument
+            {
+                { "_allMsgs", new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }) },
+                { "_totalCount", new BsonDocument("$size", new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() })) },
+                {
+                    "_msgIds",
+                    new BsonDocument("$map", new BsonDocument
+                    {
+                        { "input", new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }) },
+                        { "as", "m" },
+                        { "in", new BsonDocument("$ifNull", new BsonArray { "$$m._id", "$$m.Id" }) }
+                    })
+                }
+            });
+
+            BsonValue fallbackEndExpr = beforeIndex.HasValue
+                ? new BsonDocument("$min", new BsonArray
+                {
+                    "$_totalCount",
+                    new BsonDocument("$max", new BsonArray { 0, beforeIndex.Value })
+                })
+                : "$_totalCount";
+
+            BsonValue endIdxExpr;
+            if (!string.IsNullOrWhiteSpace(beforeMessageId))
+            {
+                var foundIdxExpr = new BsonDocument("$indexOfArray", new BsonArray { "$_msgIds", beforeMessageId });
+                endIdxExpr = new BsonDocument("$cond", new BsonArray
+                {
+                    new BsonDocument("$gte", new BsonArray { foundIdxExpr, 0 }),
+                    foundIdxExpr,
+                    fallbackEndExpr
+                });
+            }
+            else
+            {
+                endIdxExpr = fallbackEndExpr;
+            }
+
+            var stage2 = new BsonDocument("$addFields", new BsonDocument("_endIdx", endIdxExpr));
+
+            var startIdxExpr = new BsonDocument("$max", new BsonArray
+            {
+                0,
+                new BsonDocument("$subtract", new BsonArray { "$_endIdx", safeLimit })
+            });
+
+            var stage3 = new BsonDocument("$addFields", new BsonDocument
+            {
+                { "_startIdx", startIdxExpr },
+                { "_sliceCount", new BsonDocument("$subtract", new BsonArray { "$_endIdx", startIdxExpr }) }
+            });
+
+            var projectStage = new BsonDocument("$project", new BsonDocument
+            {
+                { "_id", 1 },
+                { "TotalCount", "$_totalCount" },
+                { "StartIndex", "$_startIdx" },
+                {
+                    "Messages",
+                    new BsonDocument("$cond", new BsonArray
+                    {
+                        new BsonDocument("$gt", new BsonArray { "$_sliceCount", 0 }),
+                        new BsonDocument("$slice", new BsonArray { "$_allMsgs", "$_startIdx", "$_sliceCount" }),
+                        new BsonArray()
+                    })
+                }
+            });
+
+            var projected = await _chatSessionsCollection
+                .Aggregate()
+                .Match(x => x.Id == id)
+                .AppendStage<ProjectedChatMessagesPage>(stage1)
+                .AppendStage<ProjectedChatMessagesPage>(stage2)
+                .AppendStage<ProjectedChatMessagesPage>(stage3)
+                .AppendStage<ProjectedChatMessagesPage>(projectStage)
+                .FirstOrDefaultAsync();
+
+            if (projected == null)
+            {
+                return null;
+            }
+
+            projected.Messages.RemoveAll(m => m.HasError || (m.Content != null && m.Content.StartsWith("[LLM Connection Error")));
+
+            return new ChatMessagesPageResponse
+            {
+                SessionId = projected.Id,
+                Messages = projected.Messages,
+                StartIndex = projected.StartIndex,
+                TotalCount = projected.TotalCount,
+                HasMore = projected.StartIndex > 0
+            };
+        }
+
+        var session = await GetChatSessionByIdAsync(id);
+        if (session == null)
+        {
+            return null;
+        }
+
+        var allMsgs = session.Messages ?? new List<ChatMessage>();
+        var totalCount = allMsgs.Count;
+        var endExclusive = totalCount;
+
+        if (!string.IsNullOrWhiteSpace(beforeMessageId))
+        {
+            var foundIdx = allMsgs.FindIndex(m => m.Id == beforeMessageId);
+            if (foundIdx >= 0)
+            {
+                endExclusive = foundIdx;
+            }
+            else if (beforeIndex.HasValue)
+            {
+                endExclusive = Math.Clamp(beforeIndex.Value, 0, totalCount);
+            }
+        }
+        else if (beforeIndex.HasValue)
+        {
+            endExclusive = Math.Clamp(beforeIndex.Value, 0, totalCount);
+        }
+
+        var startIdx = Math.Max(0, endExclusive - safeLimit);
+        var sliceCount = Math.Max(0, endExclusive - startIdx);
+        var slice = sliceCount > 0 ? allMsgs.GetRange(startIdx, sliceCount) : new List<ChatMessage>();
+
+        return new ChatMessagesPageResponse
+        {
+            SessionId = session.Id,
+            Messages = slice,
+            StartIndex = startIdx,
+            TotalCount = totalCount,
+            HasMore = startIdx > 0
+        };
+    }
 
     public async Task<List<ChatSession>> GetChatSessionsAsync(string? personaId = null)
     {

@@ -194,6 +194,9 @@ export interface ChatSession {
   contextMetrics: ChatContextMetrics;
   createdAtUtc: string;
   updatedAtUtc: string;
+  messagesStartIndex?: number;
+  hasMoreMessages?: boolean;
+  totalMessagesCount?: number;
 }
 
 export interface ChatTurnError {
@@ -210,4 +213,12 @@ export interface ChatMessageTurnResponse {
   newMessages: ChatMessage[];
   newlyLearnedFacts: PersonaMemoryFact[];
   errors?: ChatTurnError[];
+}
+
+export interface ChatMessagesPageResponse {
+  sessionId: string;
+  messages: ChatMessage[];
+  startIndex: number;
+  totalCount: number;
+  hasMore: boolean;
 }

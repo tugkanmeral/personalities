@@ -146,14 +146,25 @@ app.MapPost("/api/arena/ask", async (
 // 5. Persona Chat (1-on-1 & Group Chat with Cross-Session Memory & Token Optimization)
 app.MapGet("/api/chat/sessions", async (string? personaId, PersonaRepository repo) =>
 {
-    var sessions = await repo.GetChatSessionsAsync(personaId);
+    var sessions = await repo.GetChatSessionsSummaryAsync(personaId);
     return Results.Ok(sessions);
 });
 
-app.MapGet("/api/chat/sessions/{id}", async (string id, PersonaRepository repo) =>
+app.MapGet("/api/chat/sessions/{id}", async (string id, int? limit, PersonaRepository repo) =>
 {
-    var session = await repo.GetChatSessionByIdAsync(id);
+    var session = await repo.GetChatSessionPaginatedAsync(id, limit ?? 10);
     return session is not null ? Results.Ok(session) : Results.NotFound();
+});
+
+app.MapGet("/api/chat/sessions/{id}/messages", async (
+    string id,
+    int? limit,
+    int? beforeIndex,
+    string? beforeMessageId,
+    PersonaRepository repo) =>
+{
+    var page = await repo.GetChatMessagesPageAsync(id, limit ?? 10, beforeIndex, beforeMessageId);
+    return page is not null ? Results.Ok(page) : Results.NotFound();
 });
 
 app.MapPost("/api/chat/sessions", async (
@@ -206,7 +217,7 @@ app.MapPost("/api/chat/sessions", async (
 
     orchestrator.UpdateSessionContextMetrics(session, orderedPersonas);
     var saved = await repo.SaveChatSessionAsync(session);
-    return Results.Ok(saved);
+    return Results.Ok(PersonaRepository.CreatePaginatedSessionView(saved, 10));
 });
 
 app.MapPost("/api/chat/sessions/{id}/messages", async (
@@ -270,6 +281,7 @@ app.MapPost("/api/chat/sessions/{id}/messages", async (
         recentOtherSessionsByPersona);
 
     await repo.SaveChatSessionAsync(turnResponse.Session);
+    turnResponse.Session = PersonaRepository.CreatePaginatedSessionView(turnResponse.Session, 10);
     return Results.Ok(turnResponse);
 });
 
@@ -296,7 +308,7 @@ app.MapPost("/api/chat/sessions/{id}/compact", async (
         request?.ApiKeyOverride);
 
     var saved = await repo.SaveChatSessionAsync(session);
-    return Results.Ok(saved);
+    return Results.Ok(PersonaRepository.CreatePaginatedSessionView(saved, 10));
 });
 
 app.MapDelete("/api/chat/sessions/{id}", async (string id, PersonaRepository repo) =>

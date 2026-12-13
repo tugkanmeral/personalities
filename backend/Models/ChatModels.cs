@@ -47,6 +47,24 @@ public class ChatSession
 
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    /// <summary>
+    /// Transient pagination metadata (not stored in MongoDB): global 0-based index of Messages[0].
+    /// </summary>
+    [BsonIgnore]
+    public int MessagesStartIndex { get; set; }
+
+    /// <summary>
+    /// Transient pagination metadata (not stored in MongoDB): true when older messages exist before MessagesStartIndex.
+    /// </summary>
+    [BsonIgnore]
+    public bool HasMoreMessages { get; set; }
+
+    /// <summary>
+    /// Transient pagination metadata (not stored in MongoDB): total number of persisted messages in this session.
+    /// </summary>
+    [BsonIgnore]
+    public int TotalMessagesCount { get; set; }
 }
 
 [BsonIgnoreExtraElements]
@@ -195,4 +213,13 @@ public class ChatMessageTurnResponse
     public List<ChatMessage> NewMessages { get; set; } = new();
     public List<PersonaMemoryFact> NewlyLearnedFacts { get; set; } = new();
     public List<ChatTurnError> Errors { get; set; } = new();
+}
+
+public class ChatMessagesPageResponse
+{
+    public string SessionId { get; set; } = string.Empty;
+    public List<ChatMessage> Messages { get; set; } = new();
+    public int StartIndex { get; set; }
+    public int TotalCount { get; set; }
+    public bool HasMore { get; set; }
 }

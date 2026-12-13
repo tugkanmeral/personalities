@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Users,
   Sparkles,
@@ -30,6 +30,7 @@ import {
 import {
   ArenaAskResponse,
   ChatMessage,
+  ChatMessagesPageResponse,
   ChatMessageTurnResponse,
   ChatSession,
   ChatTurnError,
@@ -39,6 +40,8 @@ import {
   PersonaMemoryFact,
   SystemStatus,
 } from './types';
+
+const CHAT_MESSAGES_PAGE_SIZE = 10;
 
 const EMOJI_OPTIONS = ['🏍️', '🎀', '📰', '👩‍💻', '👨‍🔬', '🎨', '🧒', '👵', '🚀', '🎸', '📚', '💼'];
 
@@ -160,6 +163,8 @@ export function App() {
   // Chat State (1-on-1 & Group Chat + Memory & Privacy Inspector)
   const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
   const [activeChatSession, setActiveChatSession] = useState<ChatSession | null>(null);
+  const [loadingChatSession, setLoadingChatSession] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [chatSending, setChatSending] = useState(false);
   const [compactingMemory, setCompactingMemory] = useState(false);
@@ -169,6 +174,12 @@ export function App() {
   const [recentMemoryBanner, setRecentMemoryBanner] = useState<PersonaMemoryFact[]>([]);
   const [chatToastWarnings, setChatToastWarnings] = useState<ChatTurnError[]>([]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeChatSessionRef = useRef<ChatSession | null>(null);
+  const pendingScrollModeRef = useRef<'instant-bottom' | 'smooth-bottom' | null>(null);
+  const prependScrollSnapshotRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const loadingOlderMessagesRef = useRef(false);
+  const justCreatedSessionIdRef = useRef<string | null>(null);
 
   // Studio State
   const [editingPersona, setEditingPersona] = useState<PersonaCharacter>(DEFAULT_NEW_PERSONA);
@@ -184,11 +195,10 @@ export function App() {
 
   async function loadInitialData() {
     try {
-      const [statusRes, catalogRes, personasRes, chatSessionsRes] = await Promise.all([
+      const [statusRes, catalogRes, personasRes] = await Promise.all([
         fetch('/api/status'),
         fetch('/api/factors/catalog'),
         fetch('/api/personas'),
-        fetch('/api/chat/sessions'),
       ]);
 
       if (statusRes.ok) {
@@ -222,18 +232,53 @@ export function App() {
           setEditingPersona(list[0]);
         }
       }
-
-      if (chatSessionsRes.ok) {
-        const sessions: ChatSession[] = await chatSessionsRes.json();
-        setChatSessions(sessions);
-        if (sessions.length > 0) {
-          setActiveChatSession(sessions[0]);
-        }
-      }
     } catch (err) {
       console.error('Failed to load initial data:', err);
     }
   }
+
+  // Load lightweight session list and the latest 10 messages of the active chat when entering Chat tab
+  useEffect(() => {
+    if (activeTab !== 'chat') return;
+    enterChatPage();
+  }, [activeTab]);
+
+  // Synchronously position scroll container before browser paint:
+  // - preserve exact visual offset when prepending older pages
+  // - open at the bottom showing the latest message when entering or switching chats
+  // - smoothly scroll to the bottom when new messages arrive
+  useLayoutEffect(() => {
+    if (activeTab !== 'chat') return;
+    const container = messagesContainerRef.current;
+    if (!container) return;
+
+    if (prependScrollSnapshotRef.current) {
+      const { prevScrollHeight, prevScrollTop } = prependScrollSnapshotRef.current;
+      const heightDelta = container.scrollHeight - prevScrollHeight;
+      container.scrollTop = prevScrollTop + heightDelta;
+      prependScrollSnapshotRef.current = null;
+      return;
+    }
+
+    if (pendingScrollModeRef.current === 'instant-bottom') {
+      container.scrollTop = container.scrollHeight;
+      pendingScrollModeRef.current = null;
+      requestAnimationFrame(() => {
+        if (messagesContainerRef.current) {
+          messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+        }
+      });
+    } else if (pendingScrollModeRef.current === 'smooth-bottom') {
+      pendingScrollModeRef.current = null;
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    }
+  }, [
+    activeTab,
+    activeChatSession?.id,
+    activeChatSession?.messages.length,
+    loadingChatSession,
+    loadingOlderMessages,
+  ]);
 
   // Live preview compilation (only active while in the Studio tab)
   useEffect(() => {
@@ -396,6 +441,183 @@ export function App() {
 
   // ================= PERSONA CHAT (1-ON-1 & GROUP CHAT) HANDLERS =================
 
+  function toSessionSummary(sess: ChatSession): ChatSession {
+    const total = sess.totalMessagesCount ?? sess.contextMetrics?.totalMessageCount ?? sess.messages.length;
+    return {
+      ...sess,
+      messages: [],
+      totalMessagesCount: total,
+      messagesStartIndex: total,
+      hasMoreMessages: total > 0,
+      contextMetrics: {
+        ...sess.contextMetrics,
+        totalMessageCount: total,
+      },
+    };
+  }
+
+  function mergeTurnIntoActiveSession(prev: ChatSession | null, data: ChatMessageTurnResponse): ChatSession {
+    if (!prev || prev.id !== data.session.id) {
+      return data.session;
+    }
+
+    const existingIds = new Set(prev.messages.map((m) => m.id));
+    const freshValidMessages = (data.newMessages || []).filter(
+      (m) => !m.hasError && !m.content?.startsWith('[LLM Connection Error') && !existingIds.has(m.id)
+    );
+    const mergedMessages = [...prev.messages, ...freshValidMessages];
+    const totalCount =
+      data.session.totalMessagesCount ??
+      data.session.contextMetrics?.totalMessageCount ??
+      Math.max((prev.messagesStartIndex ?? 0) + mergedMessages.length, mergedMessages.length);
+    const startIndex = prev.messages.length === 0 ? 0 : (prev.messagesStartIndex ?? 0);
+
+    return {
+      ...data.session,
+      messages: mergedMessages,
+      messagesStartIndex: startIndex,
+      hasMoreMessages: startIndex > 0,
+      totalMessagesCount: totalCount,
+      contextMetrics: {
+        ...data.session.contextMetrics,
+        totalMessageCount: totalCount,
+      },
+    };
+  }
+
+  async function enterChatPage() {
+    try {
+      const res = await fetch('/api/chat/sessions');
+      if (!res.ok) return;
+      const sessions: ChatSession[] = await res.json();
+      setChatSessions(sessions);
+
+      if (justCreatedSessionIdRef.current) {
+        justCreatedSessionIdRef.current = null;
+        pendingScrollModeRef.current = 'instant-bottom';
+        return;
+      }
+
+      const currentId = activeChatSessionRef.current?.id;
+      const targetId =
+        currentId && sessions.some((s) => s.id === currentId)
+          ? currentId
+          : sessions[0]?.id;
+
+      if (targetId) {
+        await loadChatSessionLatest(targetId);
+      } else {
+        activeChatSessionRef.current = null;
+        setActiveChatSession(null);
+      }
+    } catch (err) {
+      console.error('Failed to load chat sessions:', err);
+    }
+  }
+
+  async function loadChatSessionLatest(sessionId: string) {
+    loadingOlderMessagesRef.current = false;
+    setLoadingOlderMessages(false);
+    prependScrollSnapshotRef.current = null;
+    setLoadingChatSession(true);
+
+    try {
+      const res = await fetch(`/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE}`);
+      if (res.ok) {
+        const detail: ChatSession = await res.json();
+        pendingScrollModeRef.current = 'instant-bottom';
+        activeChatSessionRef.current = detail;
+        setActiveChatSession(detail);
+        setChatSessions((prev) =>
+          prev.some((s) => s.id === detail.id)
+            ? prev.map((s) => (s.id === detail.id ? toSessionSummary(detail) : s))
+            : [toSessionSummary(detail), ...prev]
+        );
+      }
+    } catch (err) {
+      console.error('Failed to load chat session:', err);
+    } finally {
+      setLoadingChatSession(false);
+    }
+  }
+
+  async function loadOlderChatMessages() {
+    const current = activeChatSessionRef.current;
+    if (!current || !current.hasMoreMessages || loadingOlderMessagesRef.current || loadingChatSession) {
+      return;
+    }
+
+    const sessionId = current.id;
+    const beforeIndex = current.messagesStartIndex ?? 0;
+    if (beforeIndex <= 0) {
+      return;
+    }
+
+    const oldestMsgId = current.messages[0]?.id;
+    loadingOlderMessagesRef.current = true;
+    setLoadingOlderMessages(true);
+
+    try {
+      const params = new URLSearchParams({
+        limit: String(CHAT_MESSAGES_PAGE_SIZE),
+        beforeIndex: String(beforeIndex),
+      });
+      if (oldestMsgId) {
+        params.set('beforeMessageId', oldestMsgId);
+      }
+
+      const res = await fetch(`/api/chat/sessions/${sessionId}/messages?${params.toString()}`);
+      if (res.ok) {
+        const page: ChatMessagesPageResponse = await res.json();
+        if (activeChatSessionRef.current?.id !== sessionId) {
+          return;
+        }
+
+        const container = messagesContainerRef.current;
+        if (container) {
+          prependScrollSnapshotRef.current = {
+            prevScrollHeight: container.scrollHeight,
+            prevScrollTop: container.scrollTop,
+          };
+        }
+
+        setActiveChatSession((prev) => {
+          if (!prev || prev.id !== sessionId) return prev;
+          const existingIds = new Set(prev.messages.map((m) => m.id));
+          const olderUnique = (page.messages || []).filter((m) => !existingIds.has(m.id));
+          const next: ChatSession = {
+            ...prev,
+            messages: [...olderUnique, ...prev.messages],
+            messagesStartIndex: page.startIndex,
+            hasMoreMessages: page.hasMore,
+            totalMessagesCount: page.totalCount,
+            contextMetrics: {
+              ...prev.contextMetrics,
+              totalMessageCount: page.totalCount,
+            },
+          };
+          activeChatSessionRef.current = next;
+          return next;
+        });
+      }
+    } catch (err) {
+      console.error('Failed to load older chat messages:', err);
+    } finally {
+      loadingOlderMessagesRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }
+
+  function handleMessagesScroll(e: React.UIEvent<HTMLDivElement>) {
+    if (pendingScrollModeRef.current || loadingChatSession || loadingOlderMessagesRef.current) {
+      return;
+    }
+    const el = e.currentTarget;
+    if (el.scrollTop <= 80 && activeChatSessionRef.current?.hasMoreMessages) {
+      loadOlderChatMessages();
+    }
+  }
+
   async function handleStartChatSession(customPersonaIds?: string[]) {
     const ids = customPersonaIds && customPersonaIds.length > 0 ? customPersonaIds : selectedPersonaIds;
     if (ids.length === 0) {
@@ -412,7 +634,13 @@ export function App() {
 
       if (res.ok) {
         const created: ChatSession = await res.json();
-        setChatSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+        justCreatedSessionIdRef.current = created.id;
+        pendingScrollModeRef.current = 'instant-bottom';
+        activeChatSessionRef.current = created;
+        setChatSessions((prev) => [
+          toSessionSummary(created),
+          ...prev.filter((s) => s.id !== created.id),
+        ]);
         setActiveChatSession(created);
         setTargetResponderIds([]);
         setReplyToMessage(null);
@@ -454,9 +682,14 @@ export function App() {
 
       if (res.ok) {
         const data: ChatMessageTurnResponse = await res.json();
-        setActiveChatSession(data.session);
+        pendingScrollModeRef.current = 'smooth-bottom';
+        setActiveChatSession((prev) => {
+          const next = mergeTurnIntoActiveSession(prev, data);
+          activeChatSessionRef.current = next;
+          return next;
+        });
         setChatSessions((prev) => [
-          data.session,
+          toSessionSummary(data.session),
           ...prev.filter((s) => s.id !== data.session.id),
         ]);
 
@@ -476,10 +709,6 @@ export function App() {
             setPersonas(await personasRes.json());
           }
         }
-
-        setTimeout(() => {
-          chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-        }, 80);
       } else {
         setChatInput(messageContent);
         setReplyToMessage(previousReplyTarget);
@@ -539,9 +768,14 @@ export function App() {
 
       if (res.ok) {
         const data: ChatMessageTurnResponse = await res.json();
-        setActiveChatSession(data.session);
+        pendingScrollModeRef.current = 'smooth-bottom';
+        setActiveChatSession((prev) => {
+          const next = mergeTurnIntoActiveSession(prev, data);
+          activeChatSessionRef.current = next;
+          return next;
+        });
         setChatSessions((prev) => [
-          data.session,
+          toSessionSummary(data.session),
           ...prev.filter((s) => s.id !== data.session.id),
         ]);
 
@@ -556,10 +790,6 @@ export function App() {
             setPersonas(await personasRes.json());
           }
         }
-
-        setTimeout(() => {
-          chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-        }, 80);
       }
     } catch (err) {
       console.error('Failed to trigger persona-to-persona reply:', err);
@@ -594,9 +824,23 @@ export function App() {
 
       if (res.ok) {
         const updated: ChatSession = await res.json();
-        setActiveChatSession(updated);
+        setActiveChatSession((prev) => {
+          if (!prev || prev.id !== updated.id) {
+            activeChatSessionRef.current = updated;
+            return updated;
+          }
+          const next: ChatSession = {
+            ...updated,
+            messages: prev.messages,
+            messagesStartIndex: prev.messagesStartIndex,
+            hasMoreMessages: prev.hasMoreMessages,
+            totalMessagesCount: updated.totalMessagesCount ?? prev.totalMessagesCount,
+          };
+          activeChatSessionRef.current = next;
+          return next;
+        });
         setChatSessions((prev) =>
-          prev.map((s) => (s.id === updated.id ? updated : s))
+          prev.map((s) => (s.id === updated.id ? toSessionSummary(updated) : s))
         );
       }
     } catch (err) {
@@ -613,7 +857,12 @@ export function App() {
         const remaining = chatSessions.filter((s) => s.id !== sessionId);
         setChatSessions(remaining);
         if (activeChatSession?.id === sessionId) {
-          setActiveChatSession(remaining.length > 0 ? remaining[0] : null);
+          if (remaining.length > 0) {
+            await loadChatSessionLatest(remaining[0].id);
+          } else {
+            activeChatSessionRef.current = null;
+            setActiveChatSession(null);
+          }
         }
       }
     } catch (err) {
@@ -1308,13 +1557,18 @@ export function App() {
                   ) : (
                     chatSessions.map((sess) => {
                       const isActive = activeChatSession?.id === sess.id;
+                      const sessionTotalMsgs =
+                        sess.totalMessagesCount ??
+                        sess.contextMetrics?.totalMessageCount ??
+                        sess.messages.length;
                       return (
                         <div
                           key={sess.id}
                           onClick={() => {
-                            setActiveChatSession(sess);
                             setTargetResponderIds([]);
+                            setReplyToMessage(null);
                             setRecentMemoryBanner([]);
+                            loadChatSessionLatest(sess.id);
                           }}
                           className={`rounded-xl border p-3 cursor-pointer transition ${
                             isActive
@@ -1370,7 +1624,7 @@ export function App() {
 
                           <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
                             <span>
-                              {sess.messages.length} msgs •{' '}
+                              {sessionTotalMsgs} msgs •{' '}
                               <strong className="text-slate-300">
                                 {(sess.contextMetrics?.sessionTotalTokensSpent || 0).toLocaleString()} tok spent
                               </strong>
@@ -1535,9 +1789,34 @@ export function App() {
                     )}
 
                     {/* Messages Scroll Stream */}
-                    <div className="flex-1 overflow-y-auto p-5 space-y-4">
-                      {/* Rolling Summary Banner at the top of the stream when older turns were compacted */}
-                      {activeChatSession.rollingSummary && (
+                    <div
+                      ref={messagesContainerRef}
+                      onScroll={handleMessagesScroll}
+                      className="flex-1 overflow-y-auto p-5 space-y-4"
+                    >
+                      {/* Upward Pagination Loader / Older Messages Trigger */}
+                      {activeChatSession.hasMoreMessages && (
+                        <div className="flex justify-center">
+                          <button
+                            type="button"
+                            onClick={loadOlderChatMessages}
+                            disabled={loadingOlderMessages}
+                            className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 text-[11px] text-slate-300 disabled:opacity-70 transition"
+                          >
+                            <RotateCw
+                              className={`w-3.5 h-3.5 text-indigo-400 ${
+                                loadingOlderMessages ? 'animate-spin' : ''
+                              }`}
+                            />
+                            {loadingOlderMessages
+                              ? 'Loading older messages...'
+                              : `Load older messages (${activeChatSession.messagesStartIndex ?? 0} earlier)`}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Rolling Summary Banner at the top of the conversation when earlier turns were compacted */}
+                      {!activeChatSession.hasMoreMessages && activeChatSession.rollingSummary && (
                         <div className="bg-slate-900/80 border border-indigo-500/30 rounded-2xl p-3.5 text-xs space-y-1.5">
                           <div className="flex items-center justify-between">
                             <span className="font-bold text-indigo-300 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
@@ -1554,7 +1833,12 @@ export function App() {
                         </div>
                       )}
 
-                      {activeChatSession.messages.length === 0 ? (
+                      {loadingChatSession && activeChatSession.messages.length === 0 ? (
+                        <div className="text-center py-12 text-xs text-slate-400 flex items-center justify-center gap-2">
+                          <RotateCw className="w-4 h-4 animate-spin text-indigo-400" />
+                          <span>Loading latest messages...</span>
+                        </div>
+                      ) : activeChatSession.messages.length === 0 ? (
                         <div className="text-center py-12 text-xs text-slate-500 space-y-2">
                           <p className="text-sm text-slate-300 font-medium">
                             Say hello to {activeChatSession.participants.map((p) => p.name).join(' & ')}!
@@ -1574,7 +1858,8 @@ export function App() {
                           )
                           .map((msg, idx) => {
                           const isUser = msg.role === 'user';
-                          const isCompacted = idx < activeChatSession.summarizedUpToIndex;
+                          const globalMsgIndex = (activeChatSession.messagesStartIndex ?? 0) + idx;
+                          const isCompacted = globalMsgIndex < activeChatSession.summarizedUpToIndex;
                           const fullPersona = personas.find((p) => p.id === msg.personaId);
 
                           if (isUser) {
@@ -1963,7 +2248,11 @@ export function App() {
                       onClick={handleCompactSession}
                       disabled={
                         compactingMemory ||
-                        activeChatSession.messages.length - activeChatSession.summarizedUpToIndex <= 2
+                        (activeChatSession.totalMessagesCount ??
+                          activeChatSession.contextMetrics?.totalMessageCount ??
+                          activeChatSession.messages.length) -
+                          activeChatSession.summarizedUpToIndex <=
+                          2
                       }
                       className="w-full py-1.5 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-medium text-[11px] flex items-center justify-center gap-1.5 transition"
                     >
