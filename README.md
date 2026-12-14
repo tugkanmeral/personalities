@@ -25,6 +25,12 @@ A hybrid (`JSON DNA + Compiled Markdown System Prompt`) platform for creating sy
 
 ---
 
+## District Persona Generator (skill)
+
+`.agents/skills/district-persona-generator/` (also visible to Claude Code via `.claude/skills`) generates a varied set of personas from a location such as `Istanbul/Çekmeköy`: it researches the district, designs the cohort, asks for approval, validates against `factor-catalog.json`, and saves through `POST /api/personas` (starting the backend if needed). Every persona in the batch gets a group label such as `turkey-istanbul-cekmekoy`, shown as a `#label` chip with a group filter in the Persona Pool.
+
+---
+
 ## Configuration (`backend/appsettings.json`)
 
 Copy `backend/appsettings.Example.json` to `backend/appsettings.json` and configure your **MongoDB Connection String** and **Google Gemini API Key** / **Ollama** settings:

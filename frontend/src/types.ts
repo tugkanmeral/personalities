@@ -66,6 +66,7 @@ export interface PersonaCharacter {
   name: string;
   avatarEmoji: string;
   summaryTagline: string;
+  labels?: string[];
   demographics: DemographicsSection;
   socioEconomic: SocioEconomicSection;
   bigFive: BigFiveSection;

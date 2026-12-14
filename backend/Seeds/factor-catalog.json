@@ -145,6 +145,46 @@
         "Traditional / Skeptical of new technology"
       ],
       "defaultInfluenceHint": "Adjusts affinity toward technological and innovative options."
+    },
+    {
+      "category": "Neighborhood & Housing",
+      "key": "neighborhood_housing_type",
+      "label": "Neighborhood & Housing Type",
+      "suggestedOptions": [
+        "Gated residential complex with private amenities and green space",
+        "Dense apartment block close to public transit and local shops",
+        "Detached house or villa in a low-density area",
+        "Older neighborhood with long-standing local community ties",
+        "Student housing, dormitory, or shared rented flat",
+        "Newly built housing development on the urban fringe"
+      ],
+      "defaultInfluenceHint": "Shapes the character's everyday surroundings, sense of community, privacy, and cost-of-living pressures."
+    },
+    {
+      "category": "Daily Commute & Mobility",
+      "key": "daily_commute_pattern",
+      "label": "Daily Commute & Mobility Pattern",
+      "suggestedOptions": [
+        "Long daily commute by private car through heavy traffic",
+        "Daily commute by metro or other public transit",
+        "Walks or cycles to work or school within the neighborhood",
+        "Works from home or within the local district",
+        "Shuttle or service transport provided by employer or school"
+      ],
+      "defaultInfluenceHint": "Shapes how the character experiences time pressure, city infrastructure, and daily routines."
+    },
+    {
+      "category": "Local Roots & Migration History",
+      "key": "local_roots_migration",
+      "label": "Local Roots & Migration History",
+      "suggestedOptions": [
+        "Multi-generational local family rooted in the district",
+        "Moved from another city or region as a child with the family",
+        "Relocated to the district as an adult for work or housing",
+        "Came to the district recently to study",
+        "Returned to the district after years living elsewhere"
+      ],
+      "defaultInfluenceHint": "Shapes the character's attachment to the place, social network, and sense of belonging."
     }
   ]
 }

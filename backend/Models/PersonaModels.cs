@@ -14,6 +14,12 @@ public class PersonaCharacter
     public string AvatarEmoji { get; set; } = "🧑";
     public string SummaryTagline { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Group labels (kebab-case, e.g. "turkey-istanbul-cekmekoy") marking personas created together as one set.
+    /// Organizational metadata only: it is NOT part of the character identity and is never sent to the LLM.
+    /// </summary>
+    public List<string> Labels { get; set; } = new();
+
     public DemographicsSection Demographics { get; set; } = new();
     public SocioEconomicSection SocioEconomic { get; set; } = new();
     public BigFiveSection BigFive { get; set; } = new();

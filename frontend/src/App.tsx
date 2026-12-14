@@ -49,6 +49,7 @@ const DEFAULT_NEW_PERSONA: PersonaCharacter = {
   name: '',
   avatarEmoji: '🧑',
   summaryTagline: '',
+  labels: [],
   demographics: {
     age: 30,
     gender: 'Male',
@@ -137,6 +138,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<'arena' | 'chat' | 'studio'>('arena');
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<string[]>([]);
+  const [labelFilter, setLabelFilter] = useState<string>('');
   const [catalog, setCatalog] = useState<FactorCatalog | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
 
@@ -957,7 +959,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
       {/* TOP HEADER */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-30 px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -1068,13 +1070,15 @@ export function App() {
       </header>
 
       {/* MAIN CONTENT */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* LEFT SIDEBAR: PERSONA POOL */}
-        <aside className="w-80 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0">
+        <aside className="w-80 min-h-0 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0">
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4 text-indigo-400" />
-              <span className="font-semibold text-sm">Persona Pool ({personas.length})</span>
+              <span className="font-semibold text-sm">
+                Persona Pool ({labelFilter ? `${personas.filter((p) => p.labels?.includes(labelFilter)).length}/` : ''}{personas.length})
+              </span>
             </div>
             <button
               onClick={() => {
@@ -1092,6 +1096,26 @@ export function App() {
             </button>
           </div>
 
+          {Array.from(new Set(personas.flatMap((p) => p.labels ?? []))).length > 0 && (
+            <div className="px-4 py-2 border-b border-slate-800 flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 shrink-0">Group:</span>
+              <select
+                value={labelFilter}
+                onChange={(e) => setLabelFilter(e.target.value)}
+                className="flex-1 min-w-0 text-xs bg-slate-800 border border-slate-700 rounded-md px-2 py-1 text-slate-200"
+              >
+                <option value="">All personas</option>
+                {Array.from(new Set(personas.flatMap((p) => p.labels ?? [])))
+                  .sort()
+                  .map((label) => (
+                    <option key={label} value={label}>
+                      {label}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
+
           {(activeTab === 'arena' || activeTab === 'chat') && (
             <div className="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 space-y-2">
               <div className="flex items-center justify-between text-xs text-slate-400">
@@ -1102,15 +1126,25 @@ export function App() {
                 </span>
                 <button
                   onClick={() =>
-                    setSelectedPersonaIds(
-                      selectedPersonaIds.length === personas.length
-                        ? []
-                        : personas.map((p) => p.id!)
-                    )
+                    setSelectedPersonaIds((() => {
+                      const visibleIds = personas
+                        .filter((p) => !labelFilter || p.labels?.includes(labelFilter))
+                        .map((p) => p.id!);
+                      return visibleIds.every((id) => selectedPersonaIds.includes(id))
+                        ? selectedPersonaIds.filter((id) => !visibleIds.includes(id))
+                        : Array.from(new Set([...selectedPersonaIds, ...visibleIds]));
+                    })())
                   }
                   className="text-indigo-400 hover:underline"
                 >
-                  {selectedPersonaIds.length === personas.length ? 'Clear All' : 'Select All'}
+                  {(() => {
+                    const visibleIds = personas
+                      .filter((p) => !labelFilter || p.labels?.includes(labelFilter))
+                      .map((p) => p.id!);
+                    return visibleIds.length > 0 && visibleIds.every((id) => selectedPersonaIds.includes(id))
+                      ? 'Clear All'
+                      : 'Select All';
+                  })()}
                 </button>
               </div>
 
@@ -1129,8 +1163,8 @@ export function App() {
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-            {personas.map((p) => {
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+            {personas.filter((p) => !labelFilter || p.labels?.includes(labelFilter)).map((p) => {
               const isSelected = p.id ? selectedPersonaIds.includes(p.id) : false;
               const isEditing = activeTab === 'studio' && editingPersona.id === p.id;
               const memoryCount = p.memoryFacts?.length || 0;
@@ -1229,6 +1263,15 @@ export function App() {
                         +{p.customFactors.length} Custom
                       </span>
                     )}
+                    {(p.labels ?? []).map((label) => (
+                      <span
+                        key={label}
+                        className="text-[10px] px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                        title="Persona group label"
+                      >
+                        #{label}
+                      </span>
+                    ))}
                   </div>
                 </div>
               );
@@ -1237,7 +1280,7 @@ export function App() {
         </aside>
 
         {/* RIGHT MAIN AREA */}
-        <main className="flex-1 overflow-y-auto">
+        <main className="flex-1 min-w-0 overflow-y-auto">
           {activeTab === 'arena' ? (
             /* ================= ARENA VIEW ================= */
             <div className="max-w-6xl mx-auto p-6 space-y-6">
@@ -3127,7 +3170,7 @@ export function App() {
 
               {/* RIGHT 5 COLUMNS: LIVE HYBRID OUTPUT (MARKDOWN SYSTEM PROMPT + JSON DNA) */}
               <div className="lg:col-span-5">
-                <div className="sticky top-20 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100vh-7rem)]">
+                <div className="sticky top-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100vh-7rem)]">
                   <div className="p-4 border-b border-slate-800 flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <span className="text-2xl">{editingPersona.avatarEmoji}</span>
