@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Blocks commits that stage secret files or contain secret-looking values.
+set -u
+
+fail=0
+
+# 1) Forbidden files
+forbidden=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)(appsettings\.json|appsettings\.[^/]*\.json|\.env(\..*)?|[^/]*\.(pem|key|pfx))$' | grep -v 'appsettings\.Example\.json$')
+if [ -n "$forbidden" ]; then
+  echo "pre-commit: refusing to commit secret/config files:" >&2
+  echo "$forbidden" | sed 's/^/  - /' >&2
+  fail=1
+fi
+
+# 2) Secret-looking content in added lines (values are never printed)
+patterns='mongodb(\+srv)?://[^/[:space:]"<>:]+:[^@[:space:]"<>]+@|AIza[0-9A-Za-z_-]{30,}|AQ\.Ab[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{32,}|ghp_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+hits=$(git diff --cached -U0 --diff-filter=ACMR | grep -E '^\+[^+]' | grep -E "$patterns" | wc -l | tr -d ' ')
+if [ "$hits" != "0" ]; then
+  echo "pre-commit: $hits added line(s) look like secrets (connection string with password / API key / private key)." >&2
+  echo "  Inspect with: git diff --cached | grep -nE '<pattern>'  and replace with placeholders." >&2
+  fail=1
+fi
+
+[ "$fail" -eq 0 ] || { echo "pre-commit: commit blocked. Do not use --no-verify." >&2; exit 1; }

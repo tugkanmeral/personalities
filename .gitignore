@@ -63,3 +63,8 @@ Library/
 *.swp
 *.swo
 *~
+
+# ==========================================
+# Claude Code local files
+# ==========================================
+.claude/settings.local.json

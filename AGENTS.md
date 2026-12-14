@@ -25,6 +25,12 @@ Every AI agent working on this repository must strictly adhere to the following 
 5. **100% English Codebase & UI:**
    - All source code, comments, UI labels, prompt templates, seed files, and documentation in this repository must be written in English.
 
+6. **Secrets Must Never Reach Git (Files, Commits, History):**
+   - Never commit, stage, or write into any tracked file (code, docs, prompts, seeds, tests, skills, comments) a real MongoDB connection string with credentials, Gemini/LLM API key, password, token, or any other secret. Use placeholders such as `YOUR_GEMINI_API_KEY` and keep real values only in the git-ignored `backend/appsettings.json`.
+   - Do not read, print, `cat`, `grep`, or echo the contents of `backend/appsettings.json`, `backend/appsettings.*.json` (except `Example`), or `.env*` files, and never paste their values into chat, logs, or test output. If you only need to know whether a key exists, check for the key name without printing its value.
+   - Before every commit, review `git diff --staged` for secrets. A pre-commit hook (`.githooks/pre-commit`, enabled via `git config core.hooksPath .githooks`) blocks known secret patterns and forbidden files; never bypass it with `--no-verify`.
+   - If a secret is ever committed, stop, tell the user, and have them rotate the credential first; rewriting history does not make a leaked secret safe.
+
 ---
 
 ## 2. Architectural Principles

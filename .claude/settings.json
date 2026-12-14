@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(dotnet build:*)",
+      "Bash(npm run:*)"
+    ],
+    "deny": [
+      "Read(./backend/appsettings.json)",
+      "Read(./backend/appsettings.Development.json)",
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ]
+  }
+}
