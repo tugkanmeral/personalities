@@ -24,6 +24,7 @@ public class PersonaRepository
     private IMongoCollection<PersonaCharacter>? _personasCollection;
     private IMongoCollection<ArenaAskResponse>? _arenaHistoryCollection;
     private IMongoCollection<ChatSession>? _chatSessionsCollection;
+    private IMongoCollection<BsonDocument>? _migrationsCollection;
     private bool _mongoChecked;
     private bool _mongoAvailable;
 
@@ -86,22 +87,36 @@ public class PersonaRepository
                 _personasCollection = database.GetCollection<PersonaCharacter>(_settings.PersonasCollectionName);
                 _arenaHistoryCollection = database.GetCollection<ArenaAskResponse>(_settings.ArenaHistoryCollectionName);
                 _chatSessionsCollection = database.GetCollection<ChatSession>(_settings.ChatSessionsCollectionName);
+                _migrationsCollection = database.GetCollection<BsonDocument>(_settings.MigrationsCollectionName);
                 _mongoAvailable = true;
 
                 await EnsureIndexesAsync();
 
-                // Backfill MemoryFacts field on any existing Personas or ChatSessions documents in MongoDB
-                await _personasCollection.UpdateManyAsync(
-                    Builders<PersonaCharacter>.Filter.Exists(x => x.MemoryFacts, false),
-                    Builders<PersonaCharacter>.Update.Set(x => x.MemoryFacts, new List<PersonaMemoryFact>()));
+                // Backfill MemoryFacts on legacy Personas / ChatSessions documents. "$exists: false" cannot be
+                // served by any sensible index (MemoryFacts is an array of subdocuments), so the full scan runs
+                // once and is then recorded in the migrations collection (looked up via the built-in _id_ index).
+                await RunOnceAsync("2026-12-backfill-memoryfacts", async () =>
+                {
+                    await _personasCollection.UpdateManyAsync(
+                        Builders<PersonaCharacter>.Filter.Exists(x => x.MemoryFacts, false),
+                        Builders<PersonaCharacter>.Update.Set(x => x.MemoryFacts, new List<PersonaMemoryFact>()));
 
-                await _chatSessionsCollection.UpdateManyAsync(
-                    Builders<ChatSession>.Filter.Exists(x => x.MemoryFacts, false),
-                    Builders<ChatSession>.Update.Set(x => x.MemoryFacts, new List<PersonaMemoryFact>()));
+                    await _chatSessionsCollection.UpdateManyAsync(
+                        Builders<ChatSession>.Filter.Exists(x => x.MemoryFacts, false),
+                        Builders<ChatSession>.Update.Set(x => x.MemoryFacts, new List<PersonaMemoryFact>()));
+                });
 
-                var count = await _personasCollection.CountDocumentsAsync(FilterDefinition<PersonaCharacter>.Empty);
-                var seeds = SeedPersonas.LoadFromFile(_contentRootPath, _compiler);
-                if (count == 0 && seeds.Count > 0)
+                // Exact emptiness check without a COLLSCAN: walks one key of ix_personas_updatedAtUtc_desc.
+                var hasAnyPersona = await _personasCollection
+                    .Find(FilterDefinition<PersonaCharacter>.Empty)
+                    .SortByDescending(x => x.UpdatedAtUtc)
+                    .Limit(1)
+                    .Project(Builders<PersonaCharacter>.Projection.Include(x => x.Id))
+                    .AnyAsync();
+                var seeds = hasAnyPersona
+                    ? new List<PersonaCharacter>()
+                    : SeedPersonas.LoadFromFile(_contentRootPath, _compiler);
+                if (!hasAnyPersona && seeds.Count > 0)
                 {
                     await _personasCollection.InsertManyAsync(seeds);
                     _logger.LogInformation("Seeded {Count} initial personas into MongoDB collection '{Collection}'.",
@@ -128,6 +143,33 @@ public class PersonaRepository
         {
             _lock.Release();
         }
+    }
+
+    /// <summary>
+    /// Runs a one-time data migration and records it by key in the migrations collection, so expensive
+    /// unindexable maintenance queries never repeat on later startups. Marker lookups use the built-in _id_ index.
+    /// </summary>
+    private async Task RunOnceAsync(string migrationId, Func<Task> migration)
+    {
+        if (_migrationsCollection == null)
+        {
+            return;
+        }
+
+        var byId = Builders<BsonDocument>.Filter.Eq("_id", migrationId);
+        if (await _migrationsCollection.Find(byId).Limit(1).AnyAsync())
+        {
+            return;
+        }
+
+        await migration();
+
+        await _migrationsCollection.ReplaceOneAsync(
+            byId,
+            new BsonDocument { { "_id", migrationId }, { "AppliedAtUtc", DateTime.UtcNow } },
+            new ReplaceOptions { IsUpsert = true });
+
+        _logger.LogInformation("Applied one-time MongoDB migration '{MigrationId}'.", migrationId);
     }
 
     /// <summary>
