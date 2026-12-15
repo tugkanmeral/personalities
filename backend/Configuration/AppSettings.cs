@@ -7,6 +7,7 @@ public class MongoDbSettings
     public string PersonasCollectionName { get; set; } = "Personas";
     public string ArenaHistoryCollectionName { get; set; } = "ArenaSessions";
     public string ChatSessionsCollectionName { get; set; } = "ChatSessions";
+    public string MigrationsCollectionName { get; set; } = "SchemaMigrations";
 }
 
 public class LlmSettings
