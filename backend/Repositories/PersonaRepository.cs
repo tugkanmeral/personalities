@@ -44,6 +44,15 @@ public class PersonaRepository
         _chatFallbackFilePath = Path.Combine(dataDir, "chat_sessions_store.json");
     }
 
+    /// <summary>Raised after any persona create/update/delete so read-model caches can invalidate.</summary>
+    public event Action? PersonasChanged;
+
+    /// <summary>Raised after any chat session save/delete so read-model caches can invalidate.</summary>
+    public event Action? ChatSessionsChanged;
+
+    /// <summary>Raised after an Arena session is stored so read-model caches can invalidate.</summary>
+    public event Action? ArenaSessionsChanged;
+
     public bool IsMongoConnected => _mongoAvailable;
     public string ActiveDatabaseName => _settings.DatabaseName;
 
@@ -216,6 +225,18 @@ public class PersonaRepository
 
     public async Task<PersonaCharacter> UpsertAsync(PersonaCharacter persona)
     {
+        try
+        {
+            return await UpsertCoreAsync(persona);
+        }
+        finally
+        {
+            PersonasChanged?.Invoke();
+        }
+    }
+
+    private async Task<PersonaCharacter> UpsertCoreAsync(PersonaCharacter persona)
+    {
         if (string.IsNullOrWhiteSpace(persona.Id))
         {
             persona.Id = Guid.NewGuid().ToString("N");
@@ -259,6 +280,18 @@ public class PersonaRepository
     }
 
     public async Task<bool> DeleteAsync(string id)
+    {
+        try
+        {
+            return await DeleteCoreAsync(id);
+        }
+        finally
+        {
+            PersonasChanged?.Invoke();
+        }
+    }
+
+    private async Task<bool> DeleteCoreAsync(string id)
     {
         if (await EnsureStorageReadyAsync() && _personasCollection != null)
         {
@@ -378,12 +411,205 @@ public class PersonaRepository
             try
             {
                 await _arenaHistoryCollection.InsertOneAsync(session);
+                ArenaSessionsChanged?.Invoke();
             }
             catch (Exception ex)
             {
                 _logger.LogWarning("Could not save Arena session to MongoDB: {Message}", ex.Message);
             }
         }
+    }
+
+    // ================= DASHBOARD READ-MODEL PROJECTIONS =================
+
+    /// <summary>
+    /// Reads a minimal demographic projection of every persona (Name, Emoji, Labels, Age, Gender).
+    /// Walks ix_personas_updatedAtUtc_desc (no in-memory sort) and never transfers prompts, memories or psychology payloads.
+    /// Intended to be called through DashboardService, which caches the result in memory.
+    /// </summary>
+    public async Task<List<PersonaDemographicRow>> GetPersonaDemographicRowsAsync()
+    {
+        if (await EnsureStorageReadyAsync() && _personasCollection != null)
+        {
+            var projection = Builders<PersonaCharacter>.Projection
+                .Include(x => x.Name)
+                .Include(x => x.AvatarEmoji)
+                .Include(x => x.Labels)
+                .Include(x => x.Demographics.Age)
+                .Include(x => x.Demographics.Gender);
+
+            var docs = await _personasCollection
+                .Find(FilterDefinition<PersonaCharacter>.Empty)
+                .SortByDescending(x => x.UpdatedAtUtc)
+                .Project<PersonaCharacter>(projection)
+                .ToListAsync();
+
+            return docs.Select(ToDemographicRow).ToList();
+        }
+
+        var list = await LoadFallbackFileAsync();
+        return list.Select(ToDemographicRow).ToList();
+    }
+
+    private static PersonaDemographicRow ToDemographicRow(PersonaCharacter p) => new()
+    {
+        Id = p.Id,
+        Name = p.Name,
+        AvatarEmoji = p.AvatarEmoji,
+        Labels = p.Labels ?? new List<string>(),
+        Age = p.Demographics?.Age ?? 0,
+        Gender = string.IsNullOrWhiteSpace(p.Demographics?.Gender) ? "Unspecified" : p.Demographics.Gender.Trim()
+    };
+
+    /// <summary>
+    /// Reads a token-accounting projection of every chat session. Message contents are reduced server-side to
+    /// their character length ($strLenCP) so large conversations are not transferred.
+    /// Walks ix_chatSessions_updatedAtUtc_desc (no in-memory sort). Intended to be called through DashboardService.
+    /// </summary>
+    public async Task<List<ChatSessionTokenRow>> GetChatSessionTokenRowsAsync()
+    {
+        if (await EnsureStorageReadyAsync() && _chatSessionsCollection != null)
+        {
+            var messageMap = new BsonDocument("$map", new BsonDocument
+            {
+                { "input", new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }) },
+                { "as", "m" },
+                {
+                    "in", new BsonDocument
+                    {
+                        { "Role", "$$m.Role" },
+                        { "PersonaId", "$$m.PersonaId" },
+                        { "ContentLength", new BsonDocument("$strLenCP", new BsonDocument("$ifNull", new BsonArray { "$$m.Content", "" })) },
+                        { "EstimatedTokens", "$$m.EstimatedTokens" },
+                        { "PromptTokens", "$$m.PromptTokens" },
+                        { "CompletionTokens", "$$m.CompletionTokens" },
+                        { "ProviderUsed", "$$m.ProviderUsed" },
+                        { "ModelUsed", "$$m.ModelUsed" },
+                        { "HasError", "$$m.HasError" }
+                    }
+                }
+            });
+
+            var projectStage = new BsonDocument("$project", new BsonDocument
+            {
+                { "Title", 1 },
+                { "IsGroupChat", 1 },
+                { "Participants", 1 },
+                { "CompactionTokensSpent", 1 },
+                { "SummarizedUpToIndex", 1 },
+                { "ContextMetrics", 1 },
+                { "CreatedAtUtc", 1 },
+                { "UpdatedAtUtc", 1 },
+                { "RollingSummaryLength", new BsonDocument("$strLenCP", new BsonDocument("$ifNull", new BsonArray { "$RollingSummary", "" })) },
+                { "Messages", messageMap }
+            });
+
+            // Uses ix_chatSessions_updatedAtUtc_desc (Sort) before the projection stage
+            var docs = await _chatSessionsCollection
+                .Aggregate()
+                .SortByDescending(x => x.UpdatedAtUtc)
+                .AppendStage<BsonDocument>(projectStage)
+                .ToListAsync();
+
+            return docs.Select(ToChatSessionTokenRow).ToList();
+        }
+
+        var sessions = await LoadChatFallbackFileAsync();
+        return sessions
+            .OrderByDescending(s => s.UpdatedAtUtc)
+            .Select(s => new ChatSessionTokenRow
+            {
+                Id = s.Id,
+                Title = s.Title,
+                IsGroupChat = s.IsGroupChat,
+                Participants = s.Participants ?? new List<ChatParticipant>(),
+                CompactionTokensSpent = s.CompactionTokensSpent,
+                SummarizedUpToIndex = s.SummarizedUpToIndex,
+                RollingSummaryLength = s.RollingSummary?.Length ?? 0,
+                ContextMetrics = s.ContextMetrics ?? new ChatContextMetrics(),
+                CreatedAtUtc = s.CreatedAtUtc,
+                UpdatedAtUtc = s.UpdatedAtUtc,
+                Messages = (s.Messages ?? new List<ChatMessage>()).Select(m => new ChatMessageTokenRow
+                {
+                    Role = m.Role,
+                    PersonaId = m.PersonaId,
+                    ContentLength = m.Content?.Length ?? 0,
+                    EstimatedTokens = m.EstimatedTokens,
+                    PromptTokens = m.PromptTokens,
+                    CompletionTokens = m.CompletionTokens,
+                    ProviderUsed = m.ProviderUsed,
+                    ModelUsed = m.ModelUsed,
+                    HasError = m.HasError
+                }).ToList()
+            })
+            .ToList();
+    }
+
+    private static ChatSessionTokenRow ToChatSessionTokenRow(BsonDocument d)
+    {
+        static int Int(BsonDocument doc, string name) =>
+            doc.TryGetValue(name, out var v) && v.IsNumeric ? v.ToInt32() : 0;
+        static string Str(BsonDocument doc, string name) =>
+            doc.TryGetValue(name, out var v) && v.IsString ? v.AsString : string.Empty;
+        static DateTime Date(BsonDocument doc, string name) =>
+            doc.TryGetValue(name, out var v) && v.IsValidDateTime ? v.ToUniversalTime() : DateTime.MinValue;
+
+        var participants = d.TryGetValue("Participants", out var pv) && pv.IsBsonArray
+            ? pv.AsBsonArray.Where(x => x.IsBsonDocument)
+                .Select(x => MongoDB.Bson.Serialization.BsonSerializer.Deserialize<ChatParticipant>(x.AsBsonDocument))
+                .ToList()
+            : new List<ChatParticipant>();
+
+        var metrics = d.TryGetValue("ContextMetrics", out var cv) && cv.IsBsonDocument
+            ? MongoDB.Bson.Serialization.BsonSerializer.Deserialize<ChatContextMetrics>(cv.AsBsonDocument)
+            : new ChatContextMetrics();
+
+        var messages = d.TryGetValue("Messages", out var mv) && mv.IsBsonArray
+            ? mv.AsBsonArray.Where(x => x.IsBsonDocument).Select(x =>
+            {
+                var m = x.AsBsonDocument;
+                return new ChatMessageTokenRow
+                {
+                    Role = Str(m, "Role"),
+                    PersonaId = Str(m, "PersonaId"),
+                    ContentLength = Int(m, "ContentLength"),
+                    EstimatedTokens = Int(m, "EstimatedTokens"),
+                    PromptTokens = Int(m, "PromptTokens"),
+                    CompletionTokens = Int(m, "CompletionTokens"),
+                    ProviderUsed = Str(m, "ProviderUsed"),
+                    ModelUsed = Str(m, "ModelUsed"),
+                    HasError = m.TryGetValue("HasError", out var e) && e.IsBoolean && e.AsBoolean
+                };
+            }).ToList()
+            : new List<ChatMessageTokenRow>();
+
+        return new ChatSessionTokenRow
+        {
+            Id = d["_id"].ToString() ?? string.Empty,
+            Title = Str(d, "Title"),
+            IsGroupChat = d.TryGetValue("IsGroupChat", out var g) && g.IsBoolean && g.AsBoolean,
+            Participants = participants,
+            CompactionTokensSpent = Int(d, "CompactionTokensSpent"),
+            SummarizedUpToIndex = Int(d, "SummarizedUpToIndex"),
+            RollingSummaryLength = Int(d, "RollingSummaryLength"),
+            ContextMetrics = metrics,
+            Messages = messages,
+            CreatedAtUtc = Date(d, "CreatedAtUtc"),
+            UpdatedAtUtc = Date(d, "UpdatedAtUtc")
+        };
+    }
+
+    /// <summary>
+    /// Returns the Arena session count from collection metadata (no document scan).
+    /// </summary>
+    public async Task<long> GetArenaSessionCountAsync()
+    {
+        if (await EnsureStorageReadyAsync() && _arenaHistoryCollection != null)
+        {
+            return await _arenaHistoryCollection.EstimatedDocumentCountAsync();
+        }
+
+        return 0;
     }
 
     // ================= CHAT SESSIONS REPOSITORY METHODS =================
@@ -864,6 +1090,18 @@ public class PersonaRepository
 
     public async Task<ChatSession> SaveChatSessionAsync(ChatSession session)
     {
+        try
+        {
+            return await SaveChatSessionCoreAsync(session);
+        }
+        finally
+        {
+            ChatSessionsChanged?.Invoke();
+        }
+    }
+
+    private async Task<ChatSession> SaveChatSessionCoreAsync(ChatSession session)
+    {
         if (string.IsNullOrWhiteSpace(session.Id))
         {
             session.Id = Guid.NewGuid().ToString("N");
@@ -906,6 +1144,18 @@ public class PersonaRepository
     }
 
     public async Task<bool> DeleteChatSessionAsync(string id)
+    {
+        try
+        {
+            return await DeleteChatSessionCoreAsync(id);
+        }
+        finally
+        {
+            ChatSessionsChanged?.Invoke();
+        }
+    }
+
+    private async Task<bool> DeleteChatSessionCoreAsync(string id)
     {
         if (await EnsureStorageReadyAsync() && _chatSessionsCollection != null)
         {

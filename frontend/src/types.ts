@@ -223,3 +223,111 @@ export interface ChatMessagesPageResponse {
   totalCount: number;
   hasMore: boolean;
 }
+
+// ================= DASHBOARD (served from the backend in-memory cache) =================
+
+export interface DashboardCacheInfo {
+  snapshotTakenAtUtc: string;
+  expiresAtUtc: string;
+  servedFromCache: boolean;
+}
+
+export interface LabelCount {
+  label: string;
+  count: number;
+}
+
+export interface GenderCount {
+  gender: string;
+  count: number;
+  percentage: number;
+}
+
+export interface AgeBucket {
+  range: string;
+  minAge: number;
+  maxAge: number | null;
+  count: number;
+  byGender: Record<string, number>;
+}
+
+export interface AgeSummary {
+  min: number;
+  max: number;
+  mean: number;
+  median: number;
+}
+
+export interface DemographicsDashboard {
+  label: string;
+  totalPersonas: number;
+  filteredPersonas: number;
+  availableLabels: LabelCount[];
+  unlabeledCount: number;
+  genders: GenderCount[];
+  ageBuckets: AgeBucket[];
+  ageSummary: AgeSummary | null;
+  cache: DashboardCacheInfo;
+}
+
+export interface TokenTotals {
+  inputTokens: number;
+  outputTokens: number;
+  compactionTokens: number;
+  totalTokens: number;
+}
+
+export interface TokenSavingsSummary {
+  grossTokensAvoided: number;
+  summaryOverheadTokens: number;
+  compactionCostTokens: number;
+  netTokensSaved: number;
+  uncompressedInputTokens: number;
+  netSavedPercentage: number;
+  currentContextTokens: number;
+  currentRawContextTokens: number;
+  currentContextSavedPercentage: number;
+  compactedSessionCount: number;
+  compactedMessageCount: number;
+}
+
+export interface ModelTokenUsage {
+  provider: string;
+  model: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface SessionTokenUsage {
+  sessionId: string;
+  title: string;
+  isGroupChat: boolean;
+  participants: ChatParticipant[];
+  messageCount: number;
+  assistantReplies: number;
+  inputTokens: number;
+  outputTokens: number;
+  compactionTokens: number;
+  totalTokens: number;
+  netTokensSaved: number;
+  compactedMessageCount: number;
+  currentContextSavedPercentage: number;
+  updatedAtUtc: string;
+}
+
+export interface TokenUsageDashboard {
+  sessionCount: number;
+  groupSessionCount: number;
+  messageCount: number;
+  assistantReplyCount: number;
+  measuredReplyCount: number;
+  estimatedReplyCount: number;
+  arenaSessionCount: number;
+  totals: TokenTotals;
+  savings: TokenSavingsSummary;
+  byModel: ModelTokenUsage[];
+  sessions: SessionTokenUsage[];
+  cache: DashboardCacheInfo;
+}

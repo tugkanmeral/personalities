@@ -26,7 +26,9 @@ import {
   Zap,
   Archive,
   ShieldCheck,
+  LayoutDashboard,
 } from 'lucide-react';
+import { Dashboard } from './Dashboard';
 import {
   ArenaAskResponse,
   ChatMessage,
@@ -135,7 +137,7 @@ const GEMINI_MODEL_TIERS = [
 ];
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'arena' | 'chat' | 'studio'>('arena');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'arena' | 'chat' | 'studio'>('dashboard');
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<string[]>([]);
   const [labelFilter, setLabelFilter] = useState<string>('');
@@ -982,6 +984,17 @@ export function App() {
         {/* CENTER: TAB SWITCHER */}
         <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800">
           <button
+            onClick={() => setActiveTab('dashboard')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
+              activeTab === 'dashboard'
+                ? 'bg-indigo-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <LayoutDashboard className="w-4 h-4" />
+            Dashboard
+          </button>
+          <button
             onClick={() => setActiveTab('arena')}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
               activeTab === 'arena'
@@ -1072,6 +1085,7 @@ export function App() {
       {/* MAIN CONTENT */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* LEFT SIDEBAR: PERSONA POOL */}
+        {activeTab !== 'dashboard' && (
         <aside className="w-80 min-h-0 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0">
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -1278,10 +1292,14 @@ export function App() {
             })}
           </div>
         </aside>
+        )}
 
         {/* RIGHT MAIN AREA */}
         <main className="flex-1 min-w-0 overflow-y-auto">
-          {activeTab === 'arena' ? (
+          {activeTab === 'dashboard' ? (
+            /* ================= DASHBOARD VIEW (default home) ================= */
+            <Dashboard labelFilter={labelFilter} onLabelFilterChange={setLabelFilter} />
+          ) : activeTab === 'arena' ? (
             /* ================= ARENA VIEW ================= */
             <div className="max-w-6xl mx-auto p-6 space-y-6">
               {/* Preset Scenario Buttons */}

@@ -14,6 +14,8 @@ builder.Services.Configure<LlmSettings>(
 builder.Services.AddSingleton<PersonaCompilerService>();
 builder.Services.AddSingleton<FactorCatalogService>();
 builder.Services.AddSingleton<PersonaRepository>();
+builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<DashboardService>();
 builder.Services.AddHttpClient<LlmOrchestratorService>()
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
     {
@@ -71,6 +73,19 @@ app.MapGet("/api/status", async (
         ollamaDefaultModel = llm.Ollama.DefaultModel,
         ollamaAvailableModels = ollamaModels
     });
+});
+
+// 1b. Dashboard (served from DashboardService's in-memory cache; storage is only read on cold/invalidated cache)
+app.MapGet("/api/dashboard/demographics", async (string? label, bool? refresh, DashboardService dashboard) =>
+{
+    var result = await dashboard.GetDemographicsAsync(label, refresh ?? false);
+    return Results.Ok(result);
+});
+
+app.MapGet("/api/dashboard/token-usage", async (bool? refresh, DashboardService dashboard) =>
+{
+    var result = await dashboard.GetTokenUsageAsync(refresh ?? false);
+    return Results.Ok(result);
 });
 
 // 2. Extensible Factor Catalog
