@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Options;
+using Personalities.Api.Auth;
 using Personalities.Api.Configuration;
+using Personalities.Api.Endpoints;
 using Personalities.Api.Models;
 using Personalities.Api.Repositories;
 using Personalities.Api.Services;
@@ -15,6 +17,7 @@ builder.Services.AddSingleton<PersonaCompilerService>();
 builder.Services.AddSingleton<FactorCatalogService>();
 builder.Services.AddSingleton<PersonaRepository>();
 builder.Services.AddMemoryCache();
+builder.Services.AddPersonaLabAuth();
 builder.Services.AddSingleton<DashboardService>();
 builder.Services.AddHttpClient<LlmOrchestratorService>()
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
@@ -39,6 +42,10 @@ builder.Services.AddCors(options =>
 
 builder.Services.AddOpenApi();
 
+// Unreadable request bodies end as a bare status code in every environment (Development would throw and expose
+// parser details); UseRequestErrorBodies then adds the error contract.
+builder.Services.PostConfigure<RouteHandlerOptions>(options => options.ThrowOnBadRequest = false);
+
 var app = builder.Build();
 
 if (app.Environment.IsDevelopment())
@@ -47,6 +54,19 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseCors("FrontendPolicy");
+app.UseRequestErrorBodies();
+
+// Order matters: storage errors raised while validating a token must reach MongoUnavailableMiddleware, and the
+// tenant is resolved after authorization so 401/403 win over 404.
+app.UseMiddleware<MongoUnavailableMiddleware>();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseMiddleware<TenantContextMiddleware>();
+
+// 0. Liveness & Authentication (everything not marked AllowAnonymous requires a signed-in user)
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
+app.MapAuthEndpoints();
 
 // 1. System & Connection Status
 app.MapGet("/api/status", async (

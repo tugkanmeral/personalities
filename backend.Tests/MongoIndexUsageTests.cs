@@ -1,23 +1,24 @@
-using Microsoft.Extensions.Configuration;
 using MongoDB.Bson;
-using MongoDB.Bson.Serialization;
 using MongoDB.Driver;
 using Personalities.Api.Configuration;
 using Personalities.Api.Models;
+using Personalities.Api.Tests.Infrastructure;
 using Xunit.Abstractions;
+using static Personalities.Api.Tests.Infrastructure.MongoExplain;
 
 namespace Personalities.Api.Tests;
 
 /// <summary>
 /// Read-only guardrail for the "MongoDB Index-First" rule in AGENTS.md.
-/// Runs <c>explain</c> (queryPlanner verbosity, nothing is executed or written) against the configured database
+/// Runs <c>explain</c> (queryPlanner verbosity, nothing is executed or written) against a PersonalitiesTest_ database
 /// for every query shape issued by PersonaRepository, and asserts the winning plan walks the expected index
 /// instead of doing a COLLSCAN or an in-memory SORT.
 /// Filters and sorts are rendered from the same typed builders the repository uses, so field names cannot drift.
 /// When a repository query changes or a new one is added, mirror its shape here.
 /// </summary>
 [Trait("Category", "MongoIndexes")]
-public class MongoIndexUsageTests
+[Collection(ApiFixture.Name)]
+public class MongoIndexUsageTests : IAsyncLifetime
 {
     private const string PersonasUpdatedIndex = "ix_personas_updatedAtUtc_desc";
     private const string PersonasLabelsUpdatedIndex = "ix_personas_labels_updatedAtUtc_desc";
@@ -28,20 +29,24 @@ public class MongoIndexUsageTests
     private readonly ITestOutputHelper _output;
     private readonly IMongoDatabase _db;
     private readonly MongoDbSettings _settings;
+    private readonly ApiFixture _api;
 
-    public MongoIndexUsageTests(ITestOutputHelper output)
+    public MongoIndexUsageTests(ApiFixture api, ITestOutputHelper output)
     {
         _output = output;
-
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
-        var config = new ConfigurationBuilder()
-            .AddJsonFile(Path.Combine(repoRoot, "backend", "appsettings.json"), optional: false)
-            .Build();
-
-        _settings = new MongoDbSettings();
-        config.GetSection("MongoDbSettings").Bind(_settings);
-        _db = new MongoClient(_settings.ConnectionString).GetDatabase(_settings.DatabaseName);
+        _api = api;
+        _settings = api.Database.Settings;
+        _db = api.Database.Db;
     }
+
+    /// <summary>PersonaRepository creates its indexes on first use.</summary>
+    public async Task InitializeAsync()
+    {
+        var god = await _api.LoginGodAsync();
+        ApiAssert.Ok(await _api.Client.GetAsync("/api/personas", god.AccessToken));
+    }
+
+    public Task DisposeAsync() => Task.CompletedTask;
 
     // ================= INDEX DEFINITIONS =================
 
@@ -231,12 +236,6 @@ public class MongoIndexUsageTests
 
     // ================= HELPERS =================
 
-    private static BsonDocument Render<T>(FilterDefinition<T> filter) =>
-        filter.Render(new RenderArgs<T>(BsonSerializer.SerializerRegistry.GetSerializer<T>(), BsonSerializer.SerializerRegistry));
-
-    private static BsonDocument Render<T>(SortDefinition<T> sort) =>
-        sort.Render(new RenderArgs<T>(BsonSerializer.SerializerRegistry.GetSerializer<T>(), BsonSerializer.SerializerRegistry));
-
     private async Task<HashSet<string>> ListIndexNamesAsync(string collection)
     {
         var indexes = await (await _db.GetCollection<BsonDocument>(collection).Indexes.ListAsync()).ToListAsync();
@@ -273,64 +272,12 @@ public class MongoIndexUsageTests
 
     private async Task<QueryPlan> ExplainAsync(BsonDocument command, string description)
     {
-        var explain = await _db.RunCommandAsync<BsonDocument>(new BsonDocument
-        {
-            { "explain", command },
-            { "verbosity", "queryPlanner" }
-        });
-
-        var plan = new QueryPlan();
-        CollectWinningPlans(explain, plan, insideWinningPlan: false);
+        var plan = await MongoExplain.RunAsync(_db, command);
 
         _output.WriteLine(description);
         _output.WriteLine($"  stages: {string.Join(" > ", plan.Stages)}");
         _output.WriteLine($"  indexes: {(plan.IndexNames.Count == 0 ? "-" : string.Join(", ", plan.IndexNames))}");
         return plan;
-    }
-
-    /// <summary>
-    /// Walks an explain document (classic or SBE, find or aggregate; sharded or not) and collects every
-    /// plan stage and index name found under a "winningPlan", ignoring "rejectedPlans".
-    /// </summary>
-    private static void CollectWinningPlans(BsonValue node, QueryPlan plan, bool insideWinningPlan)
-    {
-        if (node is BsonArray array)
-        {
-            foreach (var item in array)
-            {
-                CollectWinningPlans(item, plan, insideWinningPlan);
-            }
-            return;
-        }
-
-        if (node is not BsonDocument doc)
-        {
-            return;
-        }
-
-        if (insideWinningPlan)
-        {
-            if (doc.TryGetValue("stage", out var stage) && stage.IsString) plan.Stages.Add(stage.AsString);
-            if (doc.TryGetValue("indexName", out var index) && index.IsString) plan.IndexNames.Add(index.AsString);
-        }
-
-        foreach (var element in doc)
-        {
-            if (element.Name is "rejectedPlans" or "slotBasedPlan")
-            {
-                continue;
-            }
-
-            CollectWinningPlans(element.Value, plan, insideWinningPlan || element.Name == "winningPlan");
-        }
-    }
-
-    private static void AssertIndexedWithoutSort(QueryPlan plan, string expectedIndex)
-    {
-        Assert.True(plan.Stages.Count > 0, "Explain output contained no winning plan stages.");
-        Assert.DoesNotContain("COLLSCAN", plan.Stages);
-        Assert.DoesNotContain("SORT", plan.Stages); // in-memory sort means the index does not provide the order
-        Assert.Contains(expectedIndex, plan.IndexNames);
     }
 
     private static void AssertIdLookup(QueryPlan plan)
@@ -342,11 +289,5 @@ public class MongoIndexUsageTests
         var usesIdFastPath = plan.Stages.Any(s => s is "EOF" or "IDHACK" or "EXPRESS_IXSCAN");
         Assert.True(usesIdFastPath || plan.IndexNames.Contains(IdIndex),
             $"Expected an _id lookup, got stages [{string.Join(", ", plan.Stages)}] indexes [{string.Join(", ", plan.IndexNames)}].");
-    }
-
-    private sealed class QueryPlan
-    {
-        public List<string> Stages { get; } = new();
-        public List<string> IndexNames { get; } = new();
     }
 }

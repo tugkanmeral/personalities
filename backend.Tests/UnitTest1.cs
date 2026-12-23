@@ -102,14 +102,7 @@ public class GeminiConnectionTests
     [Fact]
     public async Task MongoDb_ShouldBackfillMemoryFacts_And_EnsureIndexes()
     {
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
-        var appSettingsPath = Path.Combine(repoRoot, "backend", "appsettings.json");
-        var config = new ConfigurationBuilder()
-            .AddJsonFile(appSettingsPath, optional: false)
-            .Build();
-
-        var mongoSettings = new MongoDbSettings();
-        config.GetSection("MongoDbSettings").Bind(mongoSettings);
+        var mongoSettings = TestDatabaseSettings.Load();
 
         var client = new MongoClient(mongoSettings.ConnectionString);
         var db = client.GetDatabase(mongoSettings.DatabaseName);
