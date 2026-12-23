@@ -11,6 +11,7 @@ import {
   Tag,
   Users,
 } from 'lucide-react';
+import { apiFetch, isAbortError } from './api/client';
 import { DemographicsDashboard, TokenUsageDashboard, DashboardCacheInfo } from './types';
 
 // Validated categorical slots (dark surface): colors follow the entity, never its rank.
@@ -66,11 +67,15 @@ export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) 
   // Per-mount client memo: switching back to an already viewed label is instant (no request at all).
   // The backend keeps its own in-memory cache, so even first views of a label never hit MongoDB.
   const demoMemo = useRef(new Map<string, DemographicsDashboard>());
+  const demoSeqRef = useRef(0);
 
   const loadDemographics = useCallback(async (label: string, refresh = false) => {
+    // Only the latest request may update the view: a slow answer for a previous label would replace it.
+    const seq = ++demoSeqRef.current;
     const memo = demoMemo.current.get(label);
     if (memo && !refresh) {
       setDemographics(memo);
+      setLoadingDemo(false);
       return;
     }
     setLoadingDemo(true);
@@ -78,27 +83,30 @@ export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) 
       const params = new URLSearchParams();
       if (label) params.set('label', label);
       if (refresh) params.set('refresh', 'true');
-      const res = await fetch(`/api/dashboard/demographics?${params.toString()}`);
+      const res = await apiFetch(`/api/dashboard/demographics?${params.toString()}`);
       if (!res.ok) throw new Error(`Demographics request failed (${res.status})`);
       const data: DemographicsDashboard = await res.json();
       demoMemo.current.set(label, data);
+      if (seq !== demoSeqRef.current) return;
       setDemographics(data);
       setError(null);
     } catch (e) {
+      if (seq !== demoSeqRef.current || isAbortError(e)) return;
       setError(e instanceof Error ? e.message : 'Could not load demographics.');
     } finally {
-      setLoadingDemo(false);
+      if (seq === demoSeqRef.current) setLoadingDemo(false);
     }
   }, []);
 
   const loadTokens = useCallback(async (refresh = false) => {
     setLoadingTokens(true);
     try {
-      const res = await fetch(`/api/dashboard/token-usage${refresh ? '?refresh=true' : ''}`);
+      const res = await apiFetch(`/api/dashboard/token-usage${refresh ? '?refresh=true' : ''}`);
       if (!res.ok) throw new Error(`Token usage request failed (${res.status})`);
       setTokens(await res.json());
       setError(null);
     } catch (e) {
+      if (isAbortError(e)) return;
       setError(e instanceof Error ? e.message : 'Could not load token usage.');
     } finally {
       setLoadingTokens(false);

@@ -1,3 +1,41 @@
+// ================= AUTH & TENANCY =================
+
+export type UserRole = 'god' | 'manager' | 'user';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  tenantId: string | null;
+  tenantName: string | null;
+  permissions: string[];
+}
+
+export interface AuthSession {
+  accessToken: string;
+  expiresAtUtc: string;
+  user: AuthUser;
+}
+
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string;
+  status: 'Active' | 'Suspended';
+  plan: string;
+  allowedPackageKeys: string[];
+  enabledPackageKeys: string[];
+  maxUsers: number;
+  maxCustomPersonas: number;
+  isSystem: boolean;
+  userCount: number;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+// ================= PERSONAS =================
+
 export interface DemographicsSection {
   age: number;
   gender: string;
@@ -59,6 +97,7 @@ export interface PersonaMemoryFact {
   sourceContextLabel?: string;
   sourceSessionId: string;
   createdAtUtc: string;
+  ownerUserId?: string | null;
 }
 
 export interface PersonaCharacter {
@@ -75,6 +114,9 @@ export interface PersonaCharacter {
   memoryFacts?: PersonaMemoryFact[];
   synthesizedProfile?: SynthesizedPsychology;
   compiledSystemPromptMd?: string;
+  scope?: 'global' | 'tenant';
+  sourceTemplatePersonaId?: string | null;
+  isReadOnly?: boolean;
   createdAtUtc?: string;
   updatedAtUtc?: string;
 }
@@ -129,13 +171,14 @@ export interface ArenaAskResponse {
 
 export interface SystemStatus {
   mongoConnected: boolean;
-  databaseName: string;
   personaCount: number;
-  defaultProvider: string;
-  geminiConfigured: boolean;
-  geminiDefaultModel: string;
-  ollamaBaseUrl: string;
-  ollamaDefaultModel: string;
+  // Sent only to callers allowed to see infrastructure details.
+  databaseName?: string;
+  defaultProvider?: string;
+  geminiConfigured?: boolean;
+  geminiDefaultModel?: string;
+  ollamaBaseUrl?: string;
+  ollamaDefaultModel?: string;
   ollamaAvailableModels?: string[];
 }
 

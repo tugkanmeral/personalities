@@ -28,6 +28,12 @@ import {
   ShieldCheck,
   LayoutDashboard,
 } from 'lucide-react';
+import { ApiError, apiFetch, apiJson, isAbortError, readApiError } from './api/client';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { AuthSplash, LoginPage } from './auth/LoginPage';
+import { TenantSwitcher } from './components/TenantSwitcher';
+import { Notice, NoticeToast } from './components/ui';
+import { UserMenu } from './components/UserMenu';
 import { Dashboard } from './Dashboard';
 import {
   ArenaAskResponse,
@@ -44,6 +50,13 @@ import {
 } from './types';
 
 const CHAT_MESSAGES_PAGE_SIZE = 10;
+
+interface ChatDraft {
+  text: string;
+  replyTo: ChatMessage | null;
+}
+
+const EMPTY_CHAT_DRAFT: ChatDraft = { text: '', replyTo: null };
 
 const EMOJI_OPTIONS = ['🏍️', '🎀', '📰', '👩‍💻', '👨‍🔬', '🎨', '🧒', '👵', '🚀', '🎸', '📚', '💼'];
 
@@ -137,6 +150,35 @@ const GEMINI_MODEL_TIERS = [
 ];
 
 export function App() {
+  return (
+    <AuthProvider>
+      <AuthGate />
+    </AuthProvider>
+  );
+}
+
+function AuthGate() {
+  const { status, workspaceKey, notice, clearNotice } = useAuth();
+  if (status === 'loading' || status === 'unavailable') return <AuthSplash />;
+  if (status === 'anonymous') return <LoginPage />;
+  return (
+    <>
+      {/* The key is the reset mechanism: another user or tenant gets a fresh Workspace without any old state. */}
+      <Workspace key={workspaceKey} />
+      {notice && (
+        <div className="fixed top-20 inset-x-0 mx-auto z-50 max-w-md w-full px-4">
+          <NoticeToast notice={notice} onDismiss={clearNotice} />
+        </div>
+      )}
+    </>
+  );
+}
+
+function Workspace() {
+  const { hasPermission } = useAuth();
+  const canConfigureLlm = hasPermission('system:llm-config');
+  const canWritePersonas = hasPermission('personas:write');
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [activeTab, setActiveTab] = useState<'dashboard' | 'arena' | 'chat' | 'studio'>('dashboard');
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<string[]>([]);
@@ -150,9 +192,7 @@ export function App() {
     () => localStorage.getItem('personalab_gemini_model') || 'gemini-3.5-flash-lite'
   );
   const [ollamaModel, setOllamaModel] = useState('hf.co/inclusionAI/Ling-3.0-tiny-GGUF:Q4_K_M');
-  const [apiKeyOverride, setApiKeyOverride] = useState<string>(
-    () => localStorage.getItem('personalab_gemini_key') || ''
-  );
+  const [apiKeyOverride, setApiKeyOverride] = useState('');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   // Arena State
@@ -169,11 +209,11 @@ export function App() {
   const [activeChatSession, setActiveChatSession] = useState<ChatSession | null>(null);
   const [loadingChatSession, setLoadingChatSession] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
-  const [chatInput, setChatInput] = useState('');
+  // Composer content per chat id, so a draft or reply target can never end up in another chat.
+  const [chatDrafts, setChatDrafts] = useState<Record<string, ChatDraft>>({});
   const [chatSending, setChatSending] = useState(false);
   const [compactingMemory, setCompactingMemory] = useState(false);
   const [targetResponderIds, setTargetResponderIds] = useState<string[]>([]);
-  const [replyToMessage, setReplyToMessage] = useState<ChatMessage | null>(null);
   const [showMemoryInspector, setShowMemoryInspector] = useState(true);
   const [recentMemoryBanner, setRecentMemoryBanner] = useState<PersonaMemoryFact[]>([]);
   const [chatToastWarnings, setChatToastWarnings] = useState<ChatTurnError[]>([]);
@@ -184,6 +224,12 @@ export function App() {
   const prependScrollSnapshotRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const loadingOlderMessagesRef = useRef(false);
   const justCreatedSessionIdRef = useRef<string | null>(null);
+  const chatLoadSeqRef = useRef(0);
+  const pendingChatIdRef = useRef<string | null>(null);
+  const chatSessionsRef = useRef<ChatSession[]>(chatSessions);
+  chatSessionsRef.current = chatSessions;
+  const { text: chatInput, replyTo: replyToMessage } =
+    chatDrafts[activeChatSession?.id ?? ''] ?? EMPTY_CHAT_DRAFT;
 
   // Studio State
   const [editingPersona, setEditingPersona] = useState<PersonaCharacter>(DEFAULT_NEW_PERSONA);
@@ -194,51 +240,96 @@ export function App() {
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    loadInitialData();
+    const controller = new AbortController();
+    loadInitialData(controller.signal);
+    return () => controller.abort();
   }, []);
 
-  async function loadInitialData() {
+  async function reportFailure(res: Response, fallback: string) {
+    const { message } = await readApiError(res);
+    setNotice({ kind: 'error', text: `${fallback} ${message}` });
+  }
+
+  function reportError(err: unknown, fallback: string) {
+    // Aborted requests belong to a session, tenant or view the user has already left.
+    if (isAbortError(err)) return;
+    console.error(fallback, err);
+    setNotice({
+      kind: 'error',
+      text: `${fallback} ${err instanceof ApiError ? err.message : 'Could not reach the server.'}`,
+    });
+  }
+
+  // The LLM is configured centrally; only callers allowed to override it may name a provider, model or key.
+  function llmOverrides() {
+    return canConfigureLlm
+      ? {
+          provider,
+          model: provider === 'Gemini' ? geminiModel : ollamaModel,
+          apiKeyOverride: apiKeyOverride || undefined,
+        }
+      : {};
+  }
+
+  async function loadPersonas(signal?: AbortSignal): Promise<PersonaCharacter[]> {
+    const list = await apiJson<PersonaCharacter[]>('/api/personas', { signal });
+    const visibleIds = new Set(list.map((p) => p.id));
+    setPersonas(list);
+    setSelectedPersonaIds((prev) =>
+      prev.every((id) => visibleIds.has(id)) ? prev : prev.filter((id) => visibleIds.has(id))
+    );
+    return list;
+  }
+
+  // Follow-up reload after an action that already succeeded: its failure must not look like the action failed.
+  async function refreshPersonas() {
     try {
-      const [statusRes, catalogRes, personasRes] = await Promise.all([
-        fetch('/api/status'),
-        fetch('/api/factors/catalog'),
-        fetch('/api/personas'),
-      ]);
-
-      if (statusRes.ok) {
-        const st: SystemStatus = await statusRes.json();
-        setStatus(st);
-        if (st.defaultProvider === 'Gemini' || st.defaultProvider === 'Ollama') {
-          setProvider(st.defaultProvider);
-        }
-        if (st.ollamaDefaultModel) setOllamaModel(st.ollamaDefaultModel);
-        if (
-          st.ollamaAvailableModels &&
-          st.ollamaAvailableModels.length > 0 &&
-          !st.ollamaAvailableModels.includes(st.ollamaDefaultModel)
-        ) {
-          setOllamaModel(st.ollamaAvailableModels[0]);
-        }
-        if (st.geminiDefaultModel && !localStorage.getItem('personalab_gemini_model')) {
-          setGeminiModel(st.geminiDefaultModel);
-        }
-      }
-
-      if (catalogRes.ok) {
-        setCatalog(await catalogRes.json());
-      }
-
-      if (personasRes.ok) {
-        const list: PersonaCharacter[] = await personasRes.json();
-        setPersonas(list);
-        if (list.length > 0 && selectedPersonaIds.length === 0) {
-          setSelectedPersonaIds(list.map((p) => p.id!));
-          setEditingPersona(list[0]);
-        }
-      }
+      await loadPersonas();
     } catch (err) {
-      console.error('Failed to load initial data:', err);
+      reportError(err, 'Could not refresh the persona list.');
     }
+  }
+
+  async function loadStatus(signal: AbortSignal) {
+    const st = await apiJson<SystemStatus>('/api/status', { signal });
+    setStatus(st);
+    if (st.defaultProvider === 'Gemini' || st.defaultProvider === 'Ollama') {
+      setProvider(st.defaultProvider);
+    }
+    if (st.ollamaDefaultModel) setOllamaModel(st.ollamaDefaultModel);
+    if (
+      st.ollamaAvailableModels &&
+      st.ollamaAvailableModels.length > 0 &&
+      (!st.ollamaDefaultModel || !st.ollamaAvailableModels.includes(st.ollamaDefaultModel))
+    ) {
+      setOllamaModel(st.ollamaAvailableModels[0]);
+    }
+    if (st.geminiDefaultModel && !localStorage.getItem('personalab_gemini_model')) {
+      setGeminiModel(st.geminiDefaultModel);
+    }
+  }
+
+  async function loadCatalog(signal: AbortSignal) {
+    if (!canWritePersonas) return;
+    setCatalog(await apiJson<FactorCatalog>('/api/factors/catalog', { signal }));
+  }
+
+  async function loadInitialPersonas(signal: AbortSignal) {
+    const list = await loadPersonas(signal);
+    if (list.length === 0) return;
+    setSelectedPersonaIds((prev) => (prev.length === 0 ? list.map((p) => p.id!) : prev));
+    setEditingPersona((prev) => (prev === DEFAULT_NEW_PERSONA ? list[0] : prev));
+  }
+
+  async function loadInitialData(signal: AbortSignal) {
+    // Independent loads: one failure must not discard the others.
+    const results = await Promise.allSettled([
+      loadStatus(signal),
+      loadCatalog(signal),
+      loadInitialPersonas(signal),
+    ]);
+    const failed = results.find((r) => r.status === 'rejected' && !isAbortError(r.reason));
+    if (failed?.status === 'rejected') reportError(failed.reason, 'Could not load all workspace data.');
   }
 
   // Load lightweight session list and the latest 10 messages of the active chat when entering Chat tab
@@ -287,16 +378,20 @@ export function App() {
   // Live preview compilation (only active while in the Studio tab)
   useEffect(() => {
     if (activeTab !== 'studio') return;
+    if (!canWritePersonas) return;
 
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('/api/personas/preview-compile', {
+        const res = await apiFetch('/api/personas/preview-compile', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(editingPersona),
+          body: editingPersona,
+          signal: controller.signal,
         });
         if (res.ok) {
           const compiled: PersonaCharacter = await res.json();
+          // The form has moved on: this result may belong to another persona.
+          if (controller.signal.aborted) return;
           setEditingPersona((prev) => ({
             ...prev,
             synthesizedProfile: compiled.synthesizedProfile,
@@ -307,9 +402,13 @@ export function App() {
         // ignore preview error
       }
     }, 250);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [
     activeTab,
+    canWritePersonas,
     editingPersona.name,
     editingPersona.avatarEmoji,
     editingPersona.demographics,
@@ -331,25 +430,24 @@ export function App() {
 
     setArenaLoading(true);
     try {
-      const res = await fetch('/api/arena/ask', {
+      const res = await apiFetch('/api/arena/ask', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           personaIds: selectedPersonaIds,
           question,
           options,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
         const data: ArenaAskResponse = await res.json();
         setArenaResponse(data);
+      } else {
+        await reportFailure(res, 'Could not get answers.');
       }
     } catch (err) {
-      console.error('Arena request failed:', err);
+      reportError(err, 'Could not get answers.');
     } finally {
       setArenaLoading(false);
     }
@@ -363,17 +461,14 @@ export function App() {
 
     setRetryingPersonaIds((prev) => (prev.includes(personaId) ? prev : [...prev, personaId]));
     try {
-      const res = await fetch('/api/arena/ask', {
+      const res = await apiFetch('/api/arena/ask', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           personaIds: [personaId],
           question: activeQuestion,
           options: activeOptions,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
@@ -391,9 +486,11 @@ export function App() {
               : prev
           );
         }
+      } else {
+        await reportFailure(res, 'Could not retry this persona.');
       }
     } catch (err) {
-      console.error('Failed to retry persona:', err);
+      reportError(err, 'Could not retry this persona.');
     } finally {
       setRetryingPersonaIds((prev) => prev.filter((id) => id !== personaId));
     }
@@ -408,42 +505,56 @@ export function App() {
     setSavingPersona(true);
     setSaveMessage(null);
     try {
-      const res = await fetch('/api/personas', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editingPersona),
-      });
+      const res = await apiFetch('/api/personas', { method: 'POST', body: editingPersona });
 
       if (res.ok) {
         const saved: PersonaCharacter = await res.json();
         setEditingPersona(saved);
 
-        const listRes = await fetch('/api/personas');
-        if (listRes.ok) {
-          const list: PersonaCharacter[] = await listRes.json();
-          setPersonas(list);
-          if (saved.id && !selectedPersonaIds.includes(saved.id)) {
-            setSelectedPersonaIds((prev) => [...prev, saved.id!]);
-          }
+        await refreshPersonas();
+        if (saved.id) {
+          const savedId = saved.id;
+          setSelectedPersonaIds((prev) => (prev.includes(savedId) ? prev : [...prev, savedId]));
         }
         setSaveMessage('Persona DNA and Markdown System Prompt saved successfully!');
         setTimeout(() => setSaveMessage(null), 3500);
+      } else {
+        await reportFailure(res, 'Could not save the persona.');
       }
+    } catch (err) {
+      reportError(err, 'Could not save the persona.');
     } finally {
       setSavingPersona(false);
     }
   }
 
   async function handleDeletePersona(id: string) {
-    const res = await fetch(`/api/personas/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      const updated = personas.filter((p) => p.id !== id);
-      setPersonas(updated);
-      setSelectedPersonaIds((prev) => prev.filter((x) => x !== id));
+    try {
+      const res = await apiFetch(`/api/personas/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        setPersonas((prev) => prev.filter((p) => p.id !== id));
+        setSelectedPersonaIds((prev) => prev.filter((x) => x !== id));
+      } else {
+        await reportFailure(res, 'Could not delete the persona.');
+      }
+    } catch (err) {
+      reportError(err, 'Could not delete the persona.');
     }
   }
 
   // ================= PERSONA CHAT (1-ON-1 & GROUP CHAT) HANDLERS =================
+
+  function updateChatDraft(sessionId: string, update: (prev: ChatDraft) => ChatDraft) {
+    setChatDrafts((prev) => ({ ...prev, [sessionId]: update(prev[sessionId] ?? EMPTY_CHAT_DRAFT) }));
+  }
+
+  function setChatInput(text: string) {
+    if (activeChatSession) updateChatDraft(activeChatSession.id, (prev) => ({ ...prev, text }));
+  }
+
+  function setReplyToMessage(replyTo: ChatMessage | null) {
+    if (activeChatSession) updateChatDraft(activeChatSession.id, (prev) => ({ ...prev, replyTo }));
+  }
 
   function toSessionSummary(sess: ChatSession): ChatSession {
     const total = sess.totalMessagesCount ?? sess.contextMetrics?.totalMessageCount ?? sess.messages.length;
@@ -460,11 +571,7 @@ export function App() {
     };
   }
 
-  function mergeTurnIntoActiveSession(prev: ChatSession | null, data: ChatMessageTurnResponse): ChatSession {
-    if (!prev || prev.id !== data.session.id) {
-      return data.session;
-    }
-
+  function mergeTurnIntoActiveSession(prev: ChatSession, data: ChatMessageTurnResponse): ChatSession {
     const existingIds = new Set(prev.messages.map((m) => m.id));
     const freshValidMessages = (data.newMessages || []).filter(
       (m) => !m.hasError && !m.content?.startsWith('[LLM Connection Error') && !existingIds.has(m.id)
@@ -489,10 +596,33 @@ export function App() {
     };
   }
 
+  /** Applies a turn; a slow reply for a chat the user has left only updates the session list. */
+  function applyTurn(data: ChatMessageTurnResponse) {
+    const isActive = activeChatSessionRef.current?.id === data.session.id;
+    if (isActive) {
+      pendingScrollModeRef.current = 'smooth-bottom';
+      setActiveChatSession((prev) => {
+        if (!prev || prev.id !== data.session.id) return prev;
+        const next = mergeTurnIntoActiveSession(prev, data);
+        activeChatSessionRef.current = next;
+        return next;
+      });
+    }
+    setChatSessions((prev) => [
+      toSessionSummary(data.session),
+      ...prev.filter((s) => s.id !== data.session.id),
+    ]);
+    return isActive;
+  }
+
   async function enterChatPage() {
+    const loadSeq = chatLoadSeqRef.current;
     try {
-      const res = await fetch('/api/chat/sessions');
-      if (!res.ok) return;
+      const res = await apiFetch('/api/chat/sessions');
+      if (!res.ok) {
+        await reportFailure(res, 'Could not load your chats.');
+        return;
+      }
       const sessions: ChatSession[] = await res.json();
       setChatSessions(sessions);
 
@@ -501,6 +631,9 @@ export function App() {
         pendingScrollModeRef.current = 'instant-bottom';
         return;
       }
+
+      // The user opened a chat while the list was loading: keep that choice.
+      if (loadSeq !== chatLoadSeqRef.current) return;
 
       const currentId = activeChatSessionRef.current?.id;
       const targetId =
@@ -515,20 +648,24 @@ export function App() {
         setActiveChatSession(null);
       }
     } catch (err) {
-      console.error('Failed to load chat sessions:', err);
+      reportError(err, 'Could not load your chats.');
     }
   }
 
   async function loadChatSessionLatest(sessionId: string) {
+    const loadSeq = ++chatLoadSeqRef.current;
+    pendingChatIdRef.current = sessionId;
     loadingOlderMessagesRef.current = false;
     setLoadingOlderMessages(false);
     prependScrollSnapshotRef.current = null;
     setLoadingChatSession(true);
 
     try {
-      const res = await fetch(`/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE}`);
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE}`);
+      if (loadSeq !== chatLoadSeqRef.current) return;
       if (res.ok) {
         const detail: ChatSession = await res.json();
+        if (loadSeq !== chatLoadSeqRef.current) return;
         pendingScrollModeRef.current = 'instant-bottom';
         activeChatSessionRef.current = detail;
         setActiveChatSession(detail);
@@ -537,11 +674,16 @@ export function App() {
             ? prev.map((s) => (s.id === detail.id ? toSessionSummary(detail) : s))
             : [toSessionSummary(detail), ...prev]
         );
+      } else {
+        await reportFailure(res, 'Could not open the chat.');
       }
     } catch (err) {
-      console.error('Failed to load chat session:', err);
+      if (loadSeq === chatLoadSeqRef.current) reportError(err, 'Could not open the chat.');
     } finally {
-      setLoadingChatSession(false);
+      if (loadSeq === chatLoadSeqRef.current) {
+        pendingChatIdRef.current = null;
+        setLoadingChatSession(false);
+      }
     }
   }
 
@@ -570,7 +712,7 @@ export function App() {
         params.set('beforeMessageId', oldestMsgId);
       }
 
-      const res = await fetch(`/api/chat/sessions/${sessionId}/messages?${params.toString()}`);
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/messages?${params.toString()}`);
       if (res.ok) {
         const page: ChatMessagesPageResponse = await res.json();
         if (activeChatSessionRef.current?.id !== sessionId) {
@@ -605,7 +747,7 @@ export function App() {
         });
       }
     } catch (err) {
-      console.error('Failed to load older chat messages:', err);
+      if (!isAbortError(err)) console.error('Failed to load older chat messages:', err);
     } finally {
       loadingOlderMessagesRef.current = false;
       setLoadingOlderMessages(false);
@@ -630,14 +772,14 @@ export function App() {
     }
 
     try {
-      const res = await fetch('/api/chat/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ personaIds: ids }),
-      });
+      const res = await apiFetch('/api/chat/sessions', { method: 'POST', body: { personaIds: ids } });
 
       if (res.ok) {
         const created: ChatSession = await res.json();
+        // A chat that is still loading must not replace the new one.
+        chatLoadSeqRef.current++;
+        pendingChatIdRef.current = null;
+        setLoadingChatSession(false);
         justCreatedSessionIdRef.current = created.id;
         pendingScrollModeRef.current = 'instant-bottom';
         activeChatSessionRef.current = created;
@@ -647,12 +789,13 @@ export function App() {
         ]);
         setActiveChatSession(created);
         setTargetResponderIds([]);
-        setReplyToMessage(null);
         setRecentMemoryBanner([]);
         setActiveTab('chat');
+      } else {
+        await reportFailure(res, 'Could not start the chat.');
       }
     } catch (err) {
-      console.error('Failed to start chat session:', err);
+      reportError(err, 'Could not start the chat.');
     }
   }
 
@@ -661,61 +804,50 @@ export function App() {
     if (!activeChatSession || chatSending) return;
     if (!chatInput.trim() && !replyToMessage) return;
 
+    const sessionId = activeChatSession.id;
     const messageContent = chatInput.trim();
     const previousReplyTarget = replyToMessage;
     const targetMsgId = replyToMessage?.id;
-    setChatInput('');
-    setReplyToMessage(null);
+    // Goes back to the chat it was written in, whichever chat is open by then; newer content wins.
+    const restoreDraft = () =>
+      updateChatDraft(sessionId, (prev) => ({
+        text: prev.text || messageContent,
+        replyTo: prev.replyTo ?? previousReplyTarget,
+      }));
+    updateChatDraft(sessionId, () => EMPTY_CHAT_DRAFT);
     setChatSending(true);
     setRecentMemoryBanner([]);
     setChatToastWarnings([]);
 
     try {
-      const res = await fetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
+      const res = await apiFetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           content: messageContent,
           replyToMessageId: targetMsgId,
           targetPersonaIds: targetResponderIds.length > 0 ? targetResponderIds : undefined,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
         const data: ChatMessageTurnResponse = await res.json();
-        pendingScrollModeRef.current = 'smooth-bottom';
-        setActiveChatSession((prev) => {
-          const next = mergeTurnIntoActiveSession(prev, data);
-          activeChatSessionRef.current = next;
-          return next;
-        });
-        setChatSessions((prev) => [
-          toSessionSummary(data.session),
-          ...prev.filter((s) => s.id !== data.session.id),
-        ]);
+        const isActive = applyTurn(data);
 
         if (data.errors && data.errors.length > 0) {
           setChatToastWarnings(data.errors);
           // If no persona succeeded, restore the user's draft so they can retry immediately
           if (!data.newMessages || data.newMessages.length === 0) {
-            setChatInput(messageContent);
-            setReplyToMessage(previousReplyTarget);
+            restoreDraft();
           }
         }
 
         if (data.newlyLearnedFacts && data.newlyLearnedFacts.length > 0) {
-          setRecentMemoryBanner(data.newlyLearnedFacts);
-          const personasRes = await fetch('/api/personas');
-          if (personasRes.ok) {
-            setPersonas(await personasRes.json());
-          }
+          if (isActive) setRecentMemoryBanner(data.newlyLearnedFacts);
+          await refreshPersonas();
         }
       } else {
-        setChatInput(messageContent);
-        setReplyToMessage(previousReplyTarget);
+        restoreDraft();
         setChatToastWarnings([
           {
             personaId: 'system',
@@ -728,9 +860,9 @@ export function App() {
         ]);
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       console.error('Failed to send chat message:', err);
-      setChatInput(messageContent);
-      setReplyToMessage(previousReplyTarget);
+      restoreDraft();
       setChatToastWarnings([
         {
           personaId: 'system',
@@ -738,7 +870,7 @@ export function App() {
           avatarEmoji: '⚠️',
           provider,
           model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          errorMessage: 'Could not reach backend server or LLM service.',
+          errorMessage: err instanceof ApiError ? err.message : 'Could not reach backend server or LLM service.',
         },
       ]);
     } finally {
@@ -757,45 +889,33 @@ export function App() {
     setChatToastWarnings([]);
 
     try {
-      const res = await fetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
+      const res = await apiFetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           content: '',
           replyToMessageId: targetMsg.id,
           targetPersonaIds: responderPersonaIds,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
         const data: ChatMessageTurnResponse = await res.json();
-        pendingScrollModeRef.current = 'smooth-bottom';
-        setActiveChatSession((prev) => {
-          const next = mergeTurnIntoActiveSession(prev, data);
-          activeChatSessionRef.current = next;
-          return next;
-        });
-        setChatSessions((prev) => [
-          toSessionSummary(data.session),
-          ...prev.filter((s) => s.id !== data.session.id),
-        ]);
+        const isActive = applyTurn(data);
 
         if (data.errors && data.errors.length > 0) {
           setChatToastWarnings(data.errors);
         }
 
         if (data.newlyLearnedFacts && data.newlyLearnedFacts.length > 0) {
-          setRecentMemoryBanner(data.newlyLearnedFacts);
-          const personasRes = await fetch('/api/personas');
-          if (personasRes.ok) {
-            setPersonas(await personasRes.json());
-          }
+          if (isActive) setRecentMemoryBanner(data.newlyLearnedFacts);
+          await refreshPersonas();
         }
+      } else {
+        await reportFailure(res, 'Could not get a reply.');
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       console.error('Failed to trigger persona-to-persona reply:', err);
       setChatToastWarnings([
         {
@@ -804,7 +924,7 @@ export function App() {
           avatarEmoji: '⚠️',
           provider,
           model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          errorMessage: 'Could not reach backend server or LLM service.',
+          errorMessage: err instanceof ApiError ? err.message : 'Could not reach backend server or LLM service.',
         },
       ]);
     } finally {
@@ -816,23 +936,16 @@ export function App() {
     if (!activeChatSession || compactingMemory) return;
     setCompactingMemory(true);
     try {
-      const res = await fetch(`/api/chat/sessions/${activeChatSession.id}/compact`, {
+      const res = await apiFetch(`/api/chat/sessions/${activeChatSession.id}/compact`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+        body: llmOverrides(),
       });
 
       if (res.ok) {
         const updated: ChatSession = await res.json();
         setActiveChatSession((prev) => {
-          if (!prev || prev.id !== updated.id) {
-            activeChatSessionRef.current = updated;
-            return updated;
-          }
+          // The user moved to another chat meanwhile: only the session list below changes.
+          if (!prev || prev.id !== updated.id) return prev;
           const next: ChatSession = {
             ...updated,
             messages: prev.messages,
@@ -846,9 +959,11 @@ export function App() {
         setChatSessions((prev) =>
           prev.map((s) => (s.id === updated.id ? toSessionSummary(updated) : s))
         );
+      } else {
+        await reportFailure(res, 'Could not compact the chat memory.');
       }
     } catch (err) {
-      console.error('Failed to compact session memory:', err);
+      reportError(err, 'Could not compact the chat memory.');
     } finally {
       setCompactingMemory(false);
     }
@@ -856,11 +971,13 @@ export function App() {
 
   async function handleDeleteChatSession(sessionId: string) {
     try {
-      const res = await fetch(`/api/chat/sessions/${sessionId}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}`, { method: 'DELETE' });
       if (res.ok) {
-        const remaining = chatSessions.filter((s) => s.id !== sessionId);
-        setChatSessions(remaining);
-        if (activeChatSession?.id === sessionId) {
+        // Read the refs: the user may have opened another chat while the request was running.
+        const remaining = chatSessionsRef.current.filter((s) => s.id !== sessionId);
+        setChatSessions((prev) => prev.filter((s) => s.id !== sessionId));
+        const shownId = pendingChatIdRef.current ?? activeChatSessionRef.current?.id;
+        if (shownId === sessionId) {
           if (remaining.length > 0) {
             await loadChatSessionLatest(remaining[0].id);
           } else {
@@ -868,17 +985,17 @@ export function App() {
             setActiveChatSession(null);
           }
         }
+      } else {
+        await reportFailure(res, 'Could not delete the chat.');
       }
     } catch (err) {
-      console.error('Failed to delete chat session:', err);
+      reportError(err, 'Could not delete the chat.');
     }
   }
 
   async function handleDeletePersonaMemoryFact(personaId: string, factId: string) {
     try {
-      const res = await fetch(`/api/personas/${personaId}/memories/${factId}`, {
-        method: 'DELETE',
-      });
+      const res = await apiFetch(`/api/personas/${personaId}/memories/${factId}`, { method: 'DELETE' });
       if (res.ok) {
         setPersonas((prev) =>
           prev.map((p) =>
@@ -890,9 +1007,11 @@ export function App() {
               : p
           )
         );
+      } else {
+        await reportFailure(res, 'Could not delete the memory.');
       }
     } catch (err) {
-      console.error('Failed to delete persona memory fact:', err);
+      reportError(err, 'Could not delete the memory.');
     }
   }
 
@@ -1035,8 +1154,8 @@ export function App() {
           <div
             title={
               status?.mongoConnected
-                ? `Connected to MongoDB (${status.databaseName})`
-                : 'Waiting for MongoDB connection; using local JSON fallback store'
+                ? `Connected to MongoDB${status.databaseName ? ` (${status.databaseName})` : ''}`
+                : 'MongoDB unavailable'
             }
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
               status?.mongoConnected
@@ -1045,7 +1164,7 @@ export function App() {
             }`}
           >
             <Database className="w-3.5 h-3.5" />
-            {status?.mongoConnected ? 'MongoDB Active' : 'Local JSON Fallback'}
+            {status?.mongoConnected ? 'MongoDB Active' : 'Database Offline'}
           </div>
 
           {/* LLM Provider Selector */}
@@ -1079,6 +1198,9 @@ export function App() {
           >
             <Settings className="w-4 h-4" />
           </button>
+
+          <TenantSwitcher />
+          <UserMenu />
         </div>
       </header>
 
@@ -1581,7 +1703,7 @@ export function App() {
             </div>
           ) : activeTab === 'chat' ? (
             /* ================= PERSONA CHAT VIEW (1-ON-1 & GROUP + MEMORY INSPECTOR) ================= */
-            <div className="h-[calc(100vh-4.25rem)] flex overflow-hidden">
+            <div className="h-full flex overflow-hidden">
               {/* 1. CHAT SESSIONS LIST COLUMN */}
               <div className="w-72 border-r border-slate-800 bg-slate-900/30 flex flex-col shrink-0">
                 <div className="p-3.5 border-b border-slate-800 flex items-center justify-between">
@@ -1627,7 +1749,6 @@ export function App() {
                           key={sess.id}
                           onClick={() => {
                             setTargetResponderIds([]);
-                            setReplyToMessage(null);
                             setRecentMemoryBanner([]);
                             loadChatSessionLatest(sess.id);
                           }}
@@ -2194,26 +2315,28 @@ export function App() {
                               ? `Message ${activeChatSession.participants.map((p) => p.name).join(', ')}...`
                               : `Message ${activeChatSession.participants[0]?.name || 'Persona'}...`
                           }
-                          className="flex-1 rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                          className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
                         />
                         <button
                           type="submit"
                           disabled={chatSending || (!chatInput.trim() && !replyToMessage)}
-                          className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white flex items-center gap-2 shadow-lg shadow-indigo-600/20 transition shrink-0"
+                          className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white flex items-center gap-2 shadow-lg shadow-indigo-600/20 transition max-w-[60%]"
                         >
-                          <Send className="w-4 h-4" />
-                          {chatSending
-                            ? 'Replying...'
-                            : !chatInput.trim() && replyToMessage
-                            ? `Let ${
-                                targetResponderIds.length > 0
-                                  ? activeChatSession.participants
-                                      .filter((p) => targetResponderIds.includes(p.personaId))
-                                      .map((p) => p.name)
-                                      .join(', ')
-                                  : 'Persona(s)'
-                              } Reply`
-                            : 'Send'}
+                          <Send className="w-4 h-4 shrink-0" />
+                          <span className="truncate">
+                            {chatSending
+                              ? 'Replying...'
+                              : !chatInput.trim() && replyToMessage
+                              ? `Let ${
+                                  targetResponderIds.length > 0
+                                    ? activeChatSession.participants
+                                        .filter((p) => targetResponderIds.includes(p.personaId))
+                                        .map((p) => p.name)
+                                        .join(', ')
+                                    : 'Persona(s)'
+                                } Reply`
+                              : 'Send'}
+                          </span>
                         </button>
                       </div>
                     </form>
@@ -3388,16 +3511,13 @@ export function App() {
                 <input
                   type="password"
                   value={apiKeyOverride}
-                  onChange={(e) => {
-                    setApiKeyOverride(e.target.value);
-                    localStorage.setItem('personalab_gemini_key', e.target.value);
-                  }}
+                  onChange={(e) => setApiKeyOverride(e.target.value)}
                   placeholder="Enter API key here or configure in backend/appsettings.json"
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-sm"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
                   Note: If left blank, the backend uses <code>LlmSettings:Gemini:ApiKey</code> from{' '}
-                  <code>backend/appsettings.json</code>.
+                  <code>backend/appsettings.json</code>. An override is kept in memory only and is forgotten on reload.
                 </p>
               </div>
 
@@ -3499,9 +3619,10 @@ export function App() {
         </div>
       )}
 
-      {/* FLOATING WARNING TOAST VIEW FOR LLM API ERRORS / QUOTA LIMITS */}
-      {chatToastWarnings.length > 0 && (
+      {/* FLOATING TOASTS: ACTION FAILURES AND LLM API ERRORS / QUOTA LIMITS */}
+      {(notice || chatToastWarnings.length > 0) && (
         <div className="fixed top-20 right-6 z-50 max-w-md w-full space-y-2.5 pointer-events-auto">
+          {notice && <NoticeToast notice={notice} onDismiss={() => setNotice(null)} />}
           {chatToastWarnings.map((warn, idx) => (
             <div
               key={`${warn.personaId}-${idx}`}
