@@ -283,7 +283,7 @@ function TenantsCard({ packages, onPersonasChanged, onNotice }: TenantsCardProps
           packages={packages}
           onClose={() => setDialog(null)}
           onCreated={(created) => {
-            onNotice({ kind: 'success', text: `${created.name} was created. Its first manager can sign in now.` });
+            onNotice({ kind: 'success', text: `${created.name} was created. Its first manager can sign in now and switch on packages for the workspace.` });
             reloadTenants();
           }}
         />
@@ -546,6 +546,9 @@ function NewTenantModal({ packages, onClose, onCreated }: NewTenantModalProps) {
         <div>
           <p className="text-xs text-slate-400 mb-1">Allowed packages</p>
           <PackageChecklist packages={packages} selected={allowedPackageKeys ?? []} onChange={setOwnKeys} />
+          <p className="text-[11px] text-slate-500 mt-1">
+            All packages start switched off. The tenant's manager switches allowed ones on for the users.
+          </p>
         </div>
       )}
       <div className="border-t border-slate-800 pt-4 space-y-4">
@@ -762,7 +765,7 @@ function PackagesCard({ packages, onPersonasChanged, onNotice }: PackagesCardPro
                 <th className="py-2 pr-3 font-medium">Package</th>
                 <th className="py-2 px-3 font-medium">Category</th>
                 <th className="py-2 px-3 font-medium text-right">Personas</th>
-                <th className="py-2 px-3 font-medium">Included by default</th>
+                <th className="py-2 px-3 font-medium">Allowed by default</th>
                 <th className="py-2 px-3 font-medium">Published</th>
                 <th className="py-2 px-3 font-medium">Updated</th>
                 <th className="py-2 pl-3 font-medium text-right">Actions</th>
@@ -891,7 +894,7 @@ function PackageModal({ pkg, onClose, onSaved }: PackageModalProps) {
       <Field label="Description" value={description} onChange={(e) => setDescription(e.target.value)} />
       <Field label="Category" value={category} onChange={(e) => setCategory(e.target.value)} />
       <CheckboxField
-        label="Included by default in new tenants"
+        label="Allowed by default in new tenants"
         checked={isDefaultIncluded}
         onChange={setIsDefaultIncluded}
       />

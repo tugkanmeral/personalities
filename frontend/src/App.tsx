@@ -32,8 +32,9 @@ import {
   Eye,
 } from 'lucide-react';
 import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
+import { FormModal } from './admin/shared';
 import { TenantAdminPanel } from './admin/TenantAdminPanel';
-import { ApiError, apiFetch, apiJson, errorText, isAbortError, readApiError } from './api/client';
+import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, readApiError } from './api/client';
 import { canClonePersona, canDeleteFact, canEditPersona, defaultTab, TabId, visibleTabs } from './auth/access';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { AuthSplash, LoginPage } from './auth/LoginPage';
@@ -214,6 +215,8 @@ function Workspace() {
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
   const [personasLoaded, setPersonasLoaded] = useState(false);
   const personasSeqRef = useRef(0);
+  const personaLoadsRef = useRef(0);
+  const [personaToDelete, setPersonaToDelete] = useState<PersonaCharacter | null>(null);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<string[]>([]);
   const [labelFilter, setLabelFilter] = useState<string>('');
   const [catalog, setCatalog] = useState<FactorCatalog | null>(null);
@@ -291,12 +294,14 @@ function Workspace() {
   // A global persona gets its labels from the packages; a tenant persona has free group labels.
   const picksPackages = isPlatformContext && hasPermission('packages:publish');
 
-  const missingParticipants =
-    activeChatSession && personasLoaded
-      ? activeChatSession.participants.filter((part) => !personas.some((p) => p.id === part.personaId))
+  const missingFrom = (session: ChatSession) =>
+    personasLoaded
+      ? session.participants.filter((part) => !personas.some((p) => p.id === part.personaId))
       : [];
-  const chatUnavailable =
-    !!activeChatSession && (missingParticipants.length > 0 || unavailableSessionIds.has(activeChatSession.id));
+  const isBlocked = (session: ChatSession) =>
+    missingFrom(session).length > 0 || unavailableSessionIds.has(session.id);
+  const missingParticipants = activeChatSession ? missingFrom(activeChatSession) : [];
+  const chatUnavailable = !!activeChatSession && isBlocked(activeChatSession);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -337,7 +342,13 @@ function Workspace() {
   async function loadPersonas(signal?: AbortSignal): Promise<PersonaCharacter[] | null> {
     if (!canReadPersonas) return null;
     const seq = ++personasSeqRef.current;
-    const list = await apiJson<PersonaCharacter[]>('/api/personas', { signal });
+    personaLoadsRef.current++;
+    let list: PersonaCharacter[];
+    try {
+      list = await apiJson<PersonaCharacter[]>('/api/personas', { signal });
+    } finally {
+      personaLoadsRef.current--;
+    }
     if (seq !== personasSeqRef.current) return null;
     const visibleIds = new Set(list.map((p) => p.id));
     setPersonas(list);
@@ -371,6 +382,13 @@ function Workspace() {
     } catch (err) {
       reportError(err, 'Could not refresh the persona list.');
     }
+  }
+
+  /** A manager may have switched packages meanwhile, which can block a chat or release it. */
+  async function recheckPersonas() {
+    // Without the list only the server can tell, so the next message has to find out.
+    if (!canReadPersonas) setUnavailableSessionIds(new Set());
+    else if (personaLoadsRef.current === 0) await refreshPersonas();
   }
 
   async function loadStatus(signal: AbortSignal) {
@@ -420,6 +438,7 @@ function Workspace() {
   useEffect(() => {
     if (activeTab !== 'chat') return;
     enterChatPage();
+    recheckPersonas();
   }, [activeTab]);
 
   // Synchronously position scroll container before browser paint:
@@ -675,18 +694,11 @@ function Workspace() {
     }
   }
 
+  /** Throws when the server refuses; the confirmation dialog shows the reason. */
   async function handleDeletePersona(id: string) {
-    try {
-      const res = await apiFetch(`/api/personas/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setPersonas((prev) => prev.filter((p) => p.id !== id));
-        setSelectedPersonaIds((prev) => prev.filter((x) => x !== id));
-      } else {
-        await reportFailure(res, 'Could not delete the persona.');
-      }
-    } catch (err) {
-      reportError(err, 'Could not delete the persona.');
-    }
+    await apiVoid(`/api/personas/${id}`, { method: 'DELETE' });
+    setPersonas((prev) => prev.filter((p) => p.id !== id));
+    setSelectedPersonaIds((prev) => prev.filter((x) => x !== id));
   }
 
   // ================= PERSONA CHAT (1-ON-1 & GROUP CHAT) HANDLERS =================
@@ -1471,6 +1483,26 @@ function Workspace() {
             {!canReadPersonas && (
               <p className="p-3 text-xs text-slate-500">Your account cannot list personas. Contact your workspace manager.</p>
             )}
+            {personasLoaded && personas.length === 0 && (
+              <div className="p-3 space-y-2.5 text-xs text-slate-400">
+                {isPlatformContext ? (
+                  <p>No personas yet. Create the first one.</p>
+                ) : hasPermission('packages:toggle') ? (
+                  <>
+                    <p>No personas yet. Switch on a persona package to make its personas available to your workspace.</p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('tenant-admin')}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition"
+                    >
+                      Choose Packages
+                    </button>
+                  </>
+                ) : (
+                  <p>No personas are available yet. Ask your workspace manager.</p>
+                )}
+              </div>
+            )}
             {personas.filter((p) => !labelFilter || p.labels?.includes(labelFilter)).map((p) => {
               const isSelected = p.id ? selectedPersonaIds.includes(p.id) : false;
               const isEditing = activeTab === 'studio' && editingPersona.id === p.id;
@@ -1551,7 +1583,7 @@ function Workspace() {
                       )}
                       {p.id && canEdit && (
                         <button
-                          onClick={() => handleDeletePersona(p.id!)}
+                          onClick={() => setPersonaToDelete(p)}
                           title="Delete Persona"
                           className="p-1.5 rounded-lg hover:bg-red-950/60 text-slate-500 hover:text-red-400"
                         >
@@ -1883,9 +1915,7 @@ function Workspace() {
                               </button>
                             )}
                             <div className="flex items-center justify-between text-[11px] text-slate-500">
-                              <span>
-                                {res.providerUsed} • {res.modelUsed}
-                              </span>
+                              <span>{[res.providerUsed, res.modelUsed].filter(Boolean).join(' • ')}</span>
                               <span>{res.durationMs} ms</span>
                             </div>
                           </div>
@@ -1946,6 +1976,7 @@ function Workspace() {
                             setTargetResponderIds([]);
                             setRecentMemoryBanner([]);
                             loadChatSessionLatest(sess.id);
+                            if (isBlocked(sess)) recheckPersonas();
                           }}
                           className={`rounded-xl border p-3 cursor-pointer transition ${
                             isActive
@@ -2471,9 +2502,9 @@ function Workspace() {
                           You can still read or delete this chat.{' '}
                           <button
                             type="button"
-                            // Without the list only the server can tell, so the next message has to find out.
-                            onClick={() => (canReadPersonas ? refreshPersonas() : setUnavailableSessionIds(new Set()))}
-                            className="underline hover:text-white">
+                            onClick={recheckPersonas}
+                            className="underline hover:text-white"
+                          >
                             Check again
                           </button>
                         </p>
@@ -2749,7 +2780,7 @@ function Workspace() {
                                 className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
                                 title="Other personas in this group cannot see this vault"
                               >
-                                Isolated Vault
+                                Hidden from other personas
                               </span>
                             )}
                           </div>
@@ -3730,6 +3761,24 @@ function Workspace() {
           )}
         </main>
       </div>
+
+      {/* DELETE CONFIRMATION */}
+      {personaToDelete && (
+        <FormModal
+          title={`Delete ${personaToDelete.name}?`}
+          submitLabel="Delete"
+          danger
+          onClose={() => setPersonaToDelete(null)}
+          onSubmit={() => handleDeletePersona(personaToDelete.id!)}
+        >
+          <p className="text-sm text-slate-300">
+            {personaToDelete.scope === 'global'
+              ? 'This is a global persona. It and its memories disappear for every tenant.'
+              : 'The persona and its memories disappear for everyone in the workspace.'}{' '}
+            Existing chats with it become read-only. This cannot be undone.
+          </p>
+        </FormModal>
+      )}
 
       {/* PERSONA DNA / MD INSPECTION MODAL */}
       {inspectedPersona && (
