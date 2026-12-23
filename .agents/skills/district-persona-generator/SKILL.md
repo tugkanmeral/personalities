@@ -91,7 +91,7 @@ Present a compact table: Name, Age, Sub-area/profile, childhood → current fina
 `<country>-<city>-<district>`: lowercase ASCII kebab-case with Turkish characters transliterated (`ç→c, ğ→g, ı→i, ö→o, ş→s, ü→u`), e.g. `turkey-istanbul-cekmekoy`. Add extra labels only if the user asks. The UI shows labels as `#label` chips and lets the user filter the Persona Pool by group. Labels are organizational metadata and are never part of the compiled system prompt.
 
 ### Adding more people to an existing district
-Use the same label. Pick names that do not collide with existing ids; check `GET /api/personas` (filter by label) first and make the new people complement, not duplicate, the existing mix.
+Use the same label. Pick names that do not collide with existing ids; check `GET /api/personas?label=<label>` first and make the new people complement, not duplicate, the existing mix.
 
 ---
 

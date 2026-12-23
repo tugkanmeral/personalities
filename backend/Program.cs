@@ -95,9 +95,9 @@ app.MapGet("/api/factors/catalog", (FactorCatalogService catalogService) =>
 });
 
 // 3. Persona List & CRUD Operations
-app.MapGet("/api/personas", async (PersonaRepository repo) =>
+app.MapGet("/api/personas", async (string? label, PersonaRepository repo) =>
 {
-    var list = await repo.GetAllAsync();
+    var list = await repo.GetAllAsync(label);
     return Results.Ok(list);
 });
 

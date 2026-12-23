@@ -20,6 +20,7 @@ namespace Personalities.Api.Tests;
 public class MongoIndexUsageTests
 {
     private const string PersonasUpdatedIndex = "ix_personas_updatedAtUtc_desc";
+    private const string PersonasLabelsUpdatedIndex = "ix_personas_labels_updatedAtUtc_desc";
     private const string ChatUpdatedIndex = "ix_chatSessions_updatedAtUtc_desc";
     private const string ChatParticipantUpdatedIndex = "ix_chatSessions_participant_updatedAtUtc_desc";
     private const string IdIndex = "_id_";
@@ -55,6 +56,7 @@ public class MongoIndexUsageTests
 
         const string hint = "Start the backend once so PersonaRepository.EnsureIndexesAsync creates it.";
         Assert.True(personaIndexes.Contains(PersonasUpdatedIndex), $"Missing {PersonasUpdatedIndex}. {hint}");
+        Assert.True(personaIndexes.Contains(PersonasLabelsUpdatedIndex), $"Missing {PersonasLabelsUpdatedIndex}. {hint}");
         Assert.True(chatIndexes.Contains(ChatUpdatedIndex), $"Missing {ChatUpdatedIndex}. {hint}");
         Assert.True(chatIndexes.Contains(ChatParticipantUpdatedIndex), $"Missing {ChatParticipantUpdatedIndex}. {hint}");
     }
@@ -71,6 +73,18 @@ public class MongoIndexUsageTests
             sort: Render(Builders<PersonaCharacter>.Sort.Descending(x => x.UpdatedAtUtc)));
 
         AssertIndexedWithoutSort(plan, PersonasUpdatedIndex);
+    }
+
+    [Fact]
+    public async Task Personas_ByLabelSortedByUpdatedAt_UsesCompoundIndex()
+    {
+        // GetAllAsync(label)
+        var plan = await ExplainFindAsync(
+            _settings.PersonasCollectionName,
+            Render(Builders<PersonaCharacter>.Filter.AnyEq(x => x.Labels, "explain-probe-label")),
+            sort: Render(Builders<PersonaCharacter>.Sort.Descending(x => x.UpdatedAtUtc)));
+
+        AssertIndexedWithoutSort(plan, PersonasLabelsUpdatedIndex);
     }
 
     [Fact]

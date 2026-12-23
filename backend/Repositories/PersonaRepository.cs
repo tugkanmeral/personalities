@@ -186,7 +186,18 @@ public class PersonaRepository
                     Builders<PersonaCharacter>.IndexKeys.Descending(x => x.UpdatedAtUtc),
                     new CreateIndexOptions { Name = "ix_personas_updatedAtUtc_desc" });
 
-                await _personasCollection.Indexes.CreateOneAsync(personaUpdatedIndex);
+                // ESR Rule: Equality on Labels (multikey) + Sort on UpdatedAtUtc (-1)
+                var personaLabelsUpdatedIndex = new CreateIndexModel<PersonaCharacter>(
+                    Builders<PersonaCharacter>.IndexKeys
+                        .Ascending(x => x.Labels)
+                        .Descending(x => x.UpdatedAtUtc),
+                    new CreateIndexOptions { Name = "ix_personas_labels_updatedAtUtc_desc" });
+
+                await _personasCollection.Indexes.CreateManyAsync(new[]
+                {
+                    personaUpdatedIndex,
+                    personaLabelsUpdatedIndex
+                });
             }
 
             if (_arenaHistoryCollection != null)
@@ -224,10 +235,22 @@ public class PersonaRepository
         }
     }
 
-    public async Task<List<PersonaCharacter>> GetAllAsync()
+    public async Task<List<PersonaCharacter>> GetAllAsync(string? label = null)
     {
+        var normalizedLabel = label?.Trim();
+
         if (await EnsureStorageReadyAsync() && _personasCollection != null)
         {
+            if (!string.IsNullOrEmpty(normalizedLabel))
+            {
+                // Uses ix_personas_labels_updatedAtUtc_desc (ESR: Equality on Labels + Sort on UpdatedAtUtc)
+                var filter = Builders<PersonaCharacter>.Filter.AnyEq(x => x.Labels, normalizedLabel);
+                return await _personasCollection
+                    .Find(filter)
+                    .SortByDescending(x => x.UpdatedAtUtc)
+                    .ToListAsync();
+            }
+
             // Uses ix_personas_updatedAtUtc_desc
             return await _personasCollection
                 .Find(FilterDefinition<PersonaCharacter>.Empty)
@@ -235,7 +258,15 @@ public class PersonaRepository
                 .ToListAsync();
         }
 
-        return await LoadFallbackFileAsync();
+        var list = await LoadFallbackFileAsync();
+        if (!string.IsNullOrEmpty(normalizedLabel))
+        {
+            return list
+                .Where(p => p.Labels != null && p.Labels.Any(l => string.Equals(l, normalizedLabel, StringComparison.Ordinal)))
+                .ToList();
+        }
+
+        return list;
     }
 
     public async Task<PersonaCharacter?> GetByIdAsync(string id)
@@ -283,6 +314,12 @@ public class PersonaRepository
         {
             persona.Id = Guid.NewGuid().ToString("N");
         }
+
+        persona.Labels = (persona.Labels ?? new List<string>())
+            .Select(l => l?.Trim() ?? string.Empty)
+            .Where(l => !string.IsNullOrEmpty(l))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
 
         // Preserve existing MemoryFacts if the Studio form payload did not include them
         if (persona.MemoryFacts == null || persona.MemoryFacts.Count == 0)
