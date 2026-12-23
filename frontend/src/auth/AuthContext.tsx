@@ -184,6 +184,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const clearNotice = useCallback(() => setNotice(null), []);
 
+  // A rename shows up as soon as the list is reloaded; the id, and so the workspace, stays the same.
+  const selectedId = selectedTenant?.id;
+  const selectedName = tenants.find((t) => t.id === selectedId)?.name ?? selectedTenant?.name;
+  const currentTenant = useMemo<SelectedTenant | null>(
+    () => (selectedId !== undefined && selectedName !== undefined ? { id: selectedId, name: selectedName } : null),
+    [selectedId, selectedName]
+  );
+
   const value = useMemo<AuthContextValue>(
     () => ({
       status,
@@ -199,10 +207,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       tenantsLoading,
       tenantsError,
       reloadTenants,
-      selectedTenant,
+      selectedTenant: currentTenant,
       selectTenant,
-      isPlatformContext: hasPermission('tenants:impersonate') && selectedTenant === null,
-      workspaceKey: `${user?.id ?? ''}:${selectedTenant?.id ?? user?.tenantId ?? 'platform'}`,
+      isPlatformContext: hasPermission('tenants:impersonate') && currentTenant === null,
+      workspaceKey: `${user?.id ?? ''}:${currentTenant?.id ?? user?.tenantId ?? 'platform'}`,
     }),
     [
       status,
@@ -218,7 +226,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       tenantsLoading,
       tenantsError,
       reloadTenants,
-      selectedTenant,
+      currentTenant,
       selectTenant,
     ]
   );

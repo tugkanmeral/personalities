@@ -27,10 +27,18 @@ import {
   Archive,
   ShieldCheck,
   LayoutDashboard,
+  Building2,
+  CopyPlus,
+  Eye,
 } from 'lucide-react';
-import { ApiError, apiFetch, apiJson, isAbortError, readApiError } from './api/client';
+import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
+import { TenantAdminPanel } from './admin/TenantAdminPanel';
+import { ApiError, apiFetch, apiJson, errorText, isAbortError, readApiError } from './api/client';
+import { canClonePersona, canDeleteFact, canEditPersona, defaultTab, TabId, visibleTabs } from './auth/access';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { AuthSplash, LoginPage } from './auth/LoginPage';
+import { LabelsField } from './components/LabelsField';
+import { ReadOnlyBadge } from './components/ReadOnlyBadge';
 import { TenantSwitcher } from './components/TenantSwitcher';
 import { Notice, NoticeToast } from './components/ui';
 import { UserMenu } from './components/UserMenu';
@@ -46,6 +54,7 @@ import {
   FactorCatalog,
   PersonaCharacter,
   PersonaMemoryFact,
+  PersonaPackage,
   SystemStatus,
 } from './types';
 
@@ -57,6 +66,25 @@ interface ChatDraft {
 }
 
 const EMPTY_CHAT_DRAFT: ChatDraft = { text: '', replyTo: null };
+
+const TABS: Record<TabId, { label: string; icon: React.ReactNode }> = {
+  dashboard: { label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
+  arena: { label: 'Multi-Persona Arena', icon: <Sparkles className="w-4 h-4" /> },
+  chat: { label: 'Persona Chat (1:1 & Group)', icon: <MessageSquare className="w-4 h-4" /> },
+  studio: { label: 'Persona Studio (DNA + MD)', icon: <Sliders className="w-4 h-4" /> },
+  'tenant-admin': { label: 'Workspace Admin', icon: <Building2 className="w-4 h-4" /> },
+  'platform-admin': { label: 'Platform Admin', icon: <Globe className="w-4 h-4" /> },
+};
+
+/** Avatars shown in the chat header before the rest is summed up as "+N". */
+const MAX_HEADER_AVATARS = 4;
+
+/** Whether two states of the Studio form hold the same input; the live preview fills the compiled fields on its own. */
+function hasSameInput(a: PersonaCharacter, b: PersonaCharacter): boolean {
+  const input = (p: PersonaCharacter) =>
+    JSON.stringify({ ...p, synthesizedProfile: undefined, compiledSystemPromptMd: undefined });
+  return a === b || input(a) === input(b);
+}
 
 const EMOJI_OPTIONS = ['🏍️', '🎀', '📰', '👩‍💻', '👨‍🔬', '🎨', '🧒', '👵', '🚀', '🎸', '📚', '💼'];
 
@@ -175,12 +203,17 @@ function AuthGate() {
 }
 
 function Workspace() {
-  const { hasPermission } = useAuth();
+  const { hasPermission, isPlatformContext, user } = useAuth();
   const canConfigureLlm = hasPermission('system:llm-config');
+  const canReadPersonas = hasPermission('personas:read');
   const canWritePersonas = hasPermission('personas:write');
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'arena' | 'chat' | 'studio'>('dashboard');
+  const tabs = visibleTabs(hasPermission, isPlatformContext);
+  const [requestedTab, setActiveTab] = useState<TabId | null>(null);
+  const activeTab = requestedTab && tabs.includes(requestedTab) ? requestedTab : defaultTab(tabs);
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
+  const [personasLoaded, setPersonasLoaded] = useState(false);
+  const personasSeqRef = useRef(0);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<string[]>([]);
   const [labelFilter, setLabelFilter] = useState<string>('');
   const [catalog, setCatalog] = useState<FactorCatalog | null>(null);
@@ -212,6 +245,8 @@ function Workspace() {
   // Composer content per chat id, so a draft or reply target can never end up in another chat.
   const [chatDrafts, setChatDrafts] = useState<Record<string, ChatDraft>>({});
   const [chatSending, setChatSending] = useState(false);
+  const [startingChat, setStartingChat] = useState(false);
+  const startingChatRef = useRef(false);
   const [compactingMemory, setCompactingMemory] = useState(false);
   const [targetResponderIds, setTargetResponderIds] = useState<string[]>([]);
   const [showMemoryInspector, setShowMemoryInspector] = useState(true);
@@ -228,6 +263,10 @@ function Workspace() {
   const pendingChatIdRef = useRef<string | null>(null);
   const chatSessionsRef = useRef<ChatSession[]>(chatSessions);
   chatSessionsRef.current = chatSessions;
+  // Answers that were still on their way must not bring a deleted chat back.
+  const deletedChatIdsRef = useRef(new Set<string>());
+  // Chats the server refused to continue because a participant is not visible any more.
+  const [unavailableSessionIds, setUnavailableSessionIds] = useState<ReadonlySet<string>>(new Set());
   const { text: chatInput, replyTo: replyToMessage } =
     chatDrafts[activeChatSession?.id ?? ''] ?? EMPTY_CHAT_DRAFT;
 
@@ -236,8 +275,28 @@ function Workspace() {
   const [previewTab, setPreviewTab] = useState<'md' | 'json' | 'psych'>('md');
   const [interestInput, setInterestInput] = useState('');
   const [dislikeInput, setDislikeInput] = useState('');
+  const editingPersonaRef = useRef(editingPersona);
+  editingPersonaRef.current = editingPersona;
+  // A new object per opening, so a late answer can tell whether the user has moved on.
+  const openedRef = useRef({ persona: editingPersona });
   const [savingPersona, setSavingPersona] = useState(false);
+  const savingPersonaRef = useRef(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [cloningPersonaId, setCloningPersonaId] = useState<string | null>(null);
+  const cloningRef = useRef(false);
+  // undefined after a failed load: labels can then be typed instead.
+  const [packages, setPackages] = useState<PersonaPackage[] | null | undefined>(null);
+  const canEditCurrent = canEditPersona(hasPermission, editingPersona);
+  const canCloneCurrent = canClonePersona(hasPermission, editingPersona);
+  // A global persona gets its labels from the packages; a tenant persona has free group labels.
+  const picksPackages = isPlatformContext && hasPermission('packages:publish');
+
+  const missingParticipants =
+    activeChatSession && personasLoaded
+      ? activeChatSession.participants.filter((part) => !personas.some((p) => p.id === part.personaId))
+      : [];
+  const chatUnavailable =
+    !!activeChatSession && (missingParticipants.length > 0 || unavailableSessionIds.has(activeChatSession.id));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -254,10 +313,7 @@ function Workspace() {
     // Aborted requests belong to a session, tenant or view the user has already left.
     if (isAbortError(err)) return;
     console.error(fallback, err);
-    setNotice({
-      kind: 'error',
-      text: `${fallback} ${err instanceof ApiError ? err.message : 'Could not reach the server.'}`,
-    });
+    setNotice({ kind: 'error', text: `${fallback} ${errorText(err)}` });
   }
 
   // The LLM is configured centrally; only callers allowed to override it may name a provider, model or key.
@@ -271,14 +327,41 @@ function Workspace() {
       : {};
   }
 
-  async function loadPersonas(signal?: AbortSignal): Promise<PersonaCharacter[]> {
+  /** Shows a persona in the Studio form, replacing whatever is in it. */
+  function openPersona(persona: PersonaCharacter) {
+    openedRef.current = { persona };
+    setEditingPersona(persona);
+  }
+
+  /** Returns null when a newer load has replaced this one, or without the permission to list personas. */
+  async function loadPersonas(signal?: AbortSignal): Promise<PersonaCharacter[] | null> {
+    if (!canReadPersonas) return null;
+    const seq = ++personasSeqRef.current;
     const list = await apiJson<PersonaCharacter[]>('/api/personas', { signal });
+    if (seq !== personasSeqRef.current) return null;
     const visibleIds = new Set(list.map((p) => p.id));
     setPersonas(list);
+    setPersonasLoaded(true);
     setSelectedPersonaIds((prev) =>
       prev.every((id) => visibleIds.has(id)) ? prev : prev.filter((id) => visibleIds.has(id))
     );
+    // Keeps a chat blocked only while one of its personas is still missing.
+    setUnavailableSessionIds((prev) => {
+      const blocked = [...prev].filter((sessionId) =>
+        chatSessionsRef.current
+          .find((s) => s.id === sessionId)
+          ?.participantPersonaIds.some((id) => !visibleIds.has(id))
+      );
+      return blocked.length === prev.size ? prev : new Set(blocked);
+    });
+    // The Studio must not keep showing a package persona that has left the workspace.
+    const shown = editingPersonaRef.current;
+    if (shown.id && shown.isReadOnly !== false && !visibleIds.has(shown.id)) openPersona(firstPersonaToEdit(list));
     return list;
+  }
+
+  function firstPersonaToEdit(list: PersonaCharacter[]): PersonaCharacter {
+    return list.find((p) => canEditPersona(hasPermission, p)) ?? list[0] ?? DEFAULT_NEW_PERSONA;
   }
 
   // Follow-up reload after an action that already succeeded: its failure must not look like the action failed.
@@ -291,6 +374,7 @@ function Workspace() {
   }
 
   async function loadStatus(signal: AbortSignal) {
+    if (!canConfigureLlm) return;
     const st = await apiJson<SystemStatus>('/api/status', { signal });
     setStatus(st);
     if (st.defaultProvider === 'Gemini' || st.defaultProvider === 'Ollama') {
@@ -316,9 +400,9 @@ function Workspace() {
 
   async function loadInitialPersonas(signal: AbortSignal) {
     const list = await loadPersonas(signal);
-    if (list.length === 0) return;
+    if (!list || list.length === 0) return;
     setSelectedPersonaIds((prev) => (prev.length === 0 ? list.map((p) => p.id!) : prev));
-    setEditingPersona((prev) => (prev === DEFAULT_NEW_PERSONA ? list[0] : prev));
+    if (editingPersonaRef.current === DEFAULT_NEW_PERSONA) openPersona(firstPersonaToEdit(list));
   }
 
   async function loadInitialData(signal: AbortSignal) {
@@ -378,7 +462,8 @@ function Workspace() {
   // Live preview compilation (only active while in the Studio tab)
   useEffect(() => {
     if (activeTab !== 'studio') return;
-    if (!canWritePersonas) return;
+    // A read-only persona already carries its compiled prompt.
+    if (!canEditCurrent) return;
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -408,7 +493,7 @@ function Workspace() {
     };
   }, [
     activeTab,
-    canWritePersonas,
+    canEditCurrent,
     editingPersona.name,
     editingPersona.avatarEmoji,
     editingPersona.demographics,
@@ -417,6 +502,20 @@ function Workspace() {
     editingPersona.valuesAndInterests,
     editingPersona.customFactors,
   ]);
+
+  // Reloaded on every visit, because packages are edited in another tab of this page.
+  useEffect(() => {
+    if (activeTab !== 'studio' || !picksPackages) return;
+    const controller = new AbortController();
+    apiJson<PersonaPackage[]>('/api/packages', { signal: controller.signal })
+      .then(setPackages)
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        setPackages(undefined);
+        reportError(err, 'Could not load the packages.');
+      });
+    return () => controller.abort();
+  }, [activeTab, picksPackages]);
 
   function toggleSelectPersona(id: string) {
     setSelectedPersonaIds((prev) =>
@@ -445,6 +544,8 @@ function Workspace() {
         setArenaResponse(data);
       } else {
         await reportFailure(res, 'Could not get answers.');
+        // A selected persona has left the workspace since the list was loaded.
+        if (res.status === 404) await refreshPersonas();
       }
     } catch (err) {
       reportError(err, 'Could not get answers.');
@@ -497,26 +598,45 @@ function Workspace() {
   }
 
   async function handleSavePersona() {
+    if (!canEditCurrent || savingPersonaRef.current) return;
     if (!editingPersona.name.trim()) {
       alert('Please enter a name for the persona.');
       return;
     }
 
+    const sent = editingPersona;
+    const opened = openedRef.current;
+    savingPersonaRef.current = true;
     setSavingPersona(true);
     setSaveMessage(null);
     try {
-      const res = await apiFetch('/api/personas', { method: 'POST', body: editingPersona });
+      const res = await apiFetch('/api/personas', { method: 'POST', body: sent });
 
       if (res.ok) {
         const saved: PersonaCharacter = await res.json();
-        setEditingPersona(saved);
+        const stillOpen = openedRef.current === opened;
+        const reopenedAs = openedRef.current.persona;
+        setEditingPersona((prev) => {
+          if (stillOpen) {
+            if (hasSameInput(prev, sent)) return saved;
+            // Edited while saving: keep the edits, but take the id, so that the next save updates this persona.
+            const { id, scope, isReadOnly, createdAtUtc, updatedAtUtc } = saved;
+            return { ...prev, id, scope, isReadOnly, createdAtUtc, updatedAtUtc };
+          }
+          // Closed and opened again from the old list: without edits it has to show what was saved.
+          return prev.id === saved.id && hasSameInput(prev, reopenedAs) ? saved : prev;
+        });
 
         await refreshPersonas();
         if (saved.id) {
           const savedId = saved.id;
           setSelectedPersonaIds((prev) => (prev.includes(savedId) ? prev : [...prev, savedId]));
         }
-        setSaveMessage('Persona DNA and Markdown System Prompt saved successfully!');
+        setSaveMessage(
+          stillOpen
+            ? 'Persona DNA and Markdown System Prompt saved successfully!'
+            : `${saved.name} was saved successfully!`
+        );
         setTimeout(() => setSaveMessage(null), 3500);
       } else {
         await reportFailure(res, 'Could not save the persona.');
@@ -524,7 +644,34 @@ function Workspace() {
     } catch (err) {
       reportError(err, 'Could not save the persona.');
     } finally {
+      savingPersonaRef.current = false;
       setSavingPersona(false);
+    }
+  }
+
+  async function handleClonePersona(id: string) {
+    if (cloningRef.current) return;
+    const opened = openedRef.current;
+    const shown = editingPersona;
+    cloningRef.current = true;
+    setCloningPersonaId(id);
+    try {
+      const clone = await apiJson<PersonaCharacter>(`/api/personas/${id}/clone`, { method: 'POST' });
+      await refreshPersonas();
+      const text = 'Cloned. This copy belongs to your workspace and starts without memories.';
+      // Another persona or new edits in the Studio by now: opening the copy would throw them away.
+      if (openedRef.current === opened && hasSameInput(editingPersonaRef.current, shown)) {
+        openPersona(clone);
+        setActiveTab('studio');
+        setNotice({ kind: 'success', text });
+      } else {
+        setNotice({ kind: 'success', text: `${text} Open it from the Persona Pool.` });
+      }
+    } catch (err) {
+      reportError(err, 'Could not clone the persona.');
+    } finally {
+      cloningRef.current = false;
+      setCloningPersonaId(null);
     }
   }
 
@@ -598,6 +745,7 @@ function Workspace() {
 
   /** Applies a turn; a slow reply for a chat the user has left only updates the session list. */
   function applyTurn(data: ChatMessageTurnResponse) {
+    if (deletedChatIdsRef.current.has(data.session.id)) return false;
     const isActive = activeChatSessionRef.current?.id === data.session.id;
     if (isActive) {
       pendingScrollModeRef.current = 'smooth-bottom';
@@ -623,7 +771,7 @@ function Workspace() {
         await reportFailure(res, 'Could not load your chats.');
         return;
       }
-      const sessions: ChatSession[] = await res.json();
+      const sessions = ((await res.json()) as ChatSession[]).filter((s) => !deletedChatIdsRef.current.has(s.id));
       setChatSessions(sessions);
 
       if (justCreatedSessionIdRef.current) {
@@ -770,7 +918,10 @@ function Workspace() {
       alert('Please select at least one persona from the left sidebar to start a chat.');
       return;
     }
+    if (startingChatRef.current) return;
 
+    startingChatRef.current = true;
+    setStartingChat(true);
     try {
       const res = await apiFetch('/api/chat/sessions', { method: 'POST', body: { personaIds: ids } });
 
@@ -793,15 +944,61 @@ function Workspace() {
         setActiveTab('chat');
       } else {
         await reportFailure(res, 'Could not start the chat.');
+        if (res.status === 404) await refreshPersonas();
       }
     } catch (err) {
       reportError(err, 'Could not start the chat.');
+    } finally {
+      startingChatRef.current = false;
+      setStartingChat(false);
     }
+  }
+
+  /** Handles the answers after which the chat itself needs attention; false leaves the error to the caller. */
+  async function handleChatRejection(error: ApiError, sessionId: string, outcome: string): Promise<boolean> {
+    // The user has deleted this chat meanwhile, so there is nothing left to report.
+    if (deletedChatIdsRef.current.has(sessionId)) return true;
+    if (error.status !== 409) return false;
+    if (error.code === 'persona_unavailable') {
+      setUnavailableSessionIds((prev) => new Set(prev).add(sessionId));
+      await refreshPersonas();
+      return true;
+    }
+    if (error.code === 'session_conflict') {
+      // Named, because the user may be looking at another chat or tab by now.
+      const title = chatSessionsRef.current.find((s) => s.id === sessionId)?.title;
+      const name = title ? `"${title.length > 60 ? `${title.slice(0, 60)}…` : title}"` : 'The chat';
+      setNotice({ kind: 'error', text: `${name} was changed by another request at the same time. ${outcome}` });
+      // Another chat the user has opened meanwhile stays open; this one is loaded fresh when it is opened again.
+      const shownId = pendingChatIdRef.current ?? activeChatSessionRef.current?.id;
+      if (shownId === sessionId) await loadChatSessionLatest(sessionId);
+      return true;
+    }
+    return false;
+  }
+
+  function showChatFailure(title: string, err: unknown) {
+    let text = errorText(err);
+    if (err instanceof ApiError && err.isGeneric) {
+      text = canConfigureLlm
+        ? `${err.message} Please check your LLM provider settings.`
+        : 'The AI service could not answer. Please try again.';
+    }
+    setChatToastWarnings([
+      {
+        personaId: 'system',
+        personaName: title,
+        avatarEmoji: '⚠️',
+        provider,
+        model: provider === 'Gemini' ? geminiModel : ollamaModel,
+        errorMessage: text,
+      },
+    ]);
   }
 
   async function handleSendChatMessage(e?: React.FormEvent) {
     if (e) e.preventDefault();
-    if (!activeChatSession || chatSending) return;
+    if (!activeChatSession || chatSending || chatUnavailable) return;
     if (!chatInput.trim() && !replyToMessage) return;
 
     const sessionId = activeChatSession.id;
@@ -820,7 +1017,7 @@ function Workspace() {
     setChatToastWarnings([]);
 
     try {
-      const res = await apiFetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/messages`, {
         method: 'POST',
         body: {
           content: messageContent,
@@ -834,7 +1031,7 @@ function Workspace() {
         const data: ChatMessageTurnResponse = await res.json();
         const isActive = applyTurn(data);
 
-        if (data.errors && data.errors.length > 0) {
+        if (data.errors && data.errors.length > 0 && !deletedChatIdsRef.current.has(sessionId)) {
           setChatToastWarnings(data.errors);
           // If no persona succeeded, restore the user's draft so they can retry immediately
           if (!data.newMessages || data.newMessages.length === 0) {
@@ -848,31 +1045,19 @@ function Workspace() {
         }
       } else {
         restoreDraft();
-        setChatToastWarnings([
-          {
-            personaId: 'system',
-            personaName: 'LLM Service',
-            avatarEmoji: '⚠️',
-            provider,
-            model: provider === 'Gemini' ? geminiModel : ollamaModel,
-            errorMessage: `Request failed (HTTP ${res.status}). Please check your LLM provider settings.`,
-          },
-        ]);
+        const error = await readApiError(res);
+        const handled = await handleChatRejection(
+          error,
+          sessionId,
+          "Your message was not sent. The text is kept in that chat's input box."
+        );
+        if (!handled) showChatFailure('Message not sent', error);
       }
     } catch (err) {
       if (isAbortError(err)) return;
       console.error('Failed to send chat message:', err);
       restoreDraft();
-      setChatToastWarnings([
-        {
-          personaId: 'system',
-          personaName: 'LLM Connection',
-          avatarEmoji: '⚠️',
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          errorMessage: err instanceof ApiError ? err.message : 'Could not reach backend server or LLM service.',
-        },
-      ]);
+      showChatFailure('Message not sent', err);
     } finally {
       setChatSending(false);
     }
@@ -882,14 +1067,15 @@ function Workspace() {
     targetMsg: ChatMessage,
     responderPersonaIds: string[]
   ) {
-    if (!activeChatSession || chatSending || responderPersonaIds.length === 0) return;
+    if (!activeChatSession || chatSending || chatUnavailable || responderPersonaIds.length === 0) return;
 
+    const sessionId = activeChatSession.id;
     setChatSending(true);
     setRecentMemoryBanner([]);
     setChatToastWarnings([]);
 
     try {
-      const res = await apiFetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/messages`, {
         method: 'POST',
         body: {
           content: '',
@@ -903,7 +1089,7 @@ function Workspace() {
         const data: ChatMessageTurnResponse = await res.json();
         const isActive = applyTurn(data);
 
-        if (data.errors && data.errors.length > 0) {
+        if (data.errors && data.errors.length > 0 && !deletedChatIdsRef.current.has(sessionId)) {
           setChatToastWarnings(data.errors);
         }
 
@@ -912,31 +1098,25 @@ function Workspace() {
           await refreshPersonas();
         }
       } else {
-        await reportFailure(res, 'Could not get a reply.');
+        const error = await readApiError(res);
+        const handled = await handleChatRejection(error, sessionId, 'No reply was requested. Please try again.');
+        if (!handled) showChatFailure('No reply received', error);
       }
     } catch (err) {
       if (isAbortError(err)) return;
       console.error('Failed to trigger persona-to-persona reply:', err);
-      setChatToastWarnings([
-        {
-          personaId: 'system',
-          personaName: 'LLM Connection',
-          avatarEmoji: '⚠️',
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          errorMessage: err instanceof ApiError ? err.message : 'Could not reach backend server or LLM service.',
-        },
-      ]);
+      showChatFailure('No reply received', err);
     } finally {
       setChatSending(false);
     }
   }
 
   async function handleCompactSession() {
-    if (!activeChatSession || compactingMemory) return;
+    if (!activeChatSession || compactingMemory || chatUnavailable) return;
+    const sessionId = activeChatSession.id;
     setCompactingMemory(true);
     try {
-      const res = await apiFetch(`/api/chat/sessions/${activeChatSession.id}/compact`, {
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/compact`, {
         method: 'POST',
         body: llmOverrides(),
       });
@@ -960,7 +1140,9 @@ function Workspace() {
           prev.map((s) => (s.id === updated.id ? toSessionSummary(updated) : s))
         );
       } else {
-        await reportFailure(res, 'Could not compact the chat memory.');
+        const error = await readApiError(res);
+        const handled = await handleChatRejection(error, sessionId, 'The memory was not compacted. Please try again.');
+        if (!handled) reportError(error, 'Could not compact the chat memory.');
       }
     } catch (err) {
       reportError(err, 'Could not compact the chat memory.');
@@ -973,6 +1155,7 @@ function Workspace() {
     try {
       const res = await apiFetch(`/api/chat/sessions/${sessionId}`, { method: 'DELETE' });
       if (res.ok) {
+        deletedChatIdsRef.current.add(sessionId);
         // Read the refs: the user may have opened another chat while the request was running.
         const remaining = chatSessionsRef.current.filter((s) => s.id !== sessionId);
         setChatSessions((prev) => prev.filter((s) => s.id !== sessionId));
@@ -981,6 +1164,10 @@ function Workspace() {
           if (remaining.length > 0) {
             await loadChatSessionLatest(remaining[0].id);
           } else {
+            // Also drops a load of the deleted chat that is still running.
+            chatLoadSeqRef.current++;
+            pendingChatIdRef.current = null;
+            setLoadingChatSession(false);
             activeChatSessionRef.current = null;
             setActiveChatSession(null);
           }
@@ -996,7 +1183,8 @@ function Workspace() {
   async function handleDeletePersonaMemoryFact(personaId: string, factId: string) {
     try {
       const res = await apiFetch(`/api/personas/${personaId}/memories/${factId}`, { method: 'DELETE' });
-      if (res.ok) {
+      // 404: a teammate has already deleted it.
+      if (res.ok || res.status === 404) {
         setPersonas((prev) =>
           prev.map((p) =>
             p.id === personaId
@@ -1101,103 +1289,81 @@ function Workspace() {
         </div>
 
         {/* CENTER: TAB SWITCHER */}
-        <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800">
-          <button
-            onClick={() => setActiveTab('dashboard')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'dashboard'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <LayoutDashboard className="w-4 h-4" />
-            Dashboard
-          </button>
-          <button
-            onClick={() => setActiveTab('arena')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'arena'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Sparkles className="w-4 h-4" />
-            Multi-Persona Arena
-          </button>
-          <button
-            onClick={() => setActiveTab('chat')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'chat'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4" />
-            Persona Chat (1:1 & Group)
-          </button>
-          <button
-            onClick={() => setActiveTab('studio')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'studio'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Sliders className="w-4 h-4" />
-            Persona Studio (DNA + MD)
-          </button>
+        <div
+          className={`flex items-center max-w-full overflow-x-auto bg-slate-950 p-1 rounded-xl border border-slate-800 ${
+            // With the operator controls the header needs two rows; the tabs take the second one.
+            canConfigureLlm ? 'order-last min-[2300px]:order-none' : ''
+          }`}
+        >
+          {tabs.map((tab) => (
+            <button
+              key={tab}
+              onClick={() => setActiveTab(tab)}
+              className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition ${
+                activeTab === tab ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {TABS[tab].icon}
+              {TABS[tab].label}
+            </button>
+          ))}
         </div>
 
         {/* RIGHT: STATUS & LLM ENGINE SELECTOR */}
         <div className="flex items-center gap-3">
-          {/* MongoDB Status Badge */}
-          <div
-            title={
-              status?.mongoConnected
-                ? `Connected to MongoDB${status.databaseName ? ` (${status.databaseName})` : ''}`
-                : 'MongoDB unavailable'
-            }
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
-              status?.mongoConnected
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-            }`}
-          >
-            <Database className="w-3.5 h-3.5" />
-            {status?.mongoConnected ? 'MongoDB Active' : 'Database Offline'}
-          </div>
+          {/* Infrastructure state and the LLM choice are for the platform operator only. */}
+          {canConfigureLlm && (
+            <>
+              {/* MongoDB Status Badge */}
+              <div
+                title={
+                  status?.mongoConnected
+                    ? `Connected to MongoDB${status.databaseName ? ` (${status.databaseName})` : ''}`
+                    : 'MongoDB unavailable'
+                }
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
+                  status?.mongoConnected
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                }`}
+              >
+                <Database className="w-3.5 h-3.5" />
+                {status?.mongoConnected ? 'MongoDB Active' : 'Database Offline'}
+              </div>
 
-          {/* LLM Provider Selector */}
-          <div className="flex items-center bg-slate-950 rounded-lg border border-slate-800 p-1 text-xs">
-            <button
-              onClick={() => setProvider('Gemini')}
-              className={`px-2.5 py-1 rounded-md font-medium transition ${
-                provider === 'Gemini'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Google Gemini
-            </button>
-            <button
-              onClick={() => setProvider('Ollama')}
-              className={`px-2.5 py-1 rounded-md font-medium transition ${
-                provider === 'Ollama'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Local Ollama
-            </button>
-          </div>
+              {/* LLM Provider Selector */}
+              <div className="flex items-center bg-slate-950 rounded-lg border border-slate-800 p-1 text-xs">
+                <button
+                  onClick={() => setProvider('Gemini')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition ${
+                    provider === 'Gemini'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Google Gemini
+                </button>
+                <button
+                  onClick={() => setProvider('Ollama')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition ${
+                    provider === 'Ollama'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Local Ollama
+                </button>
+              </div>
 
-          <button
-            onClick={() => setShowSettingsModal(true)}
-            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
-            title="LLM Model & API Key Settings"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+              <button
+                onClick={() => setShowSettingsModal(true)}
+                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
+                title="LLM Model & API Key Settings"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            </>
+          )}
 
           <TenantSwitcher />
           <UserMenu />
@@ -1207,7 +1373,7 @@ function Workspace() {
       {/* MAIN CONTENT */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* LEFT SIDEBAR: PERSONA POOL */}
-        {activeTab !== 'dashboard' && (
+        {(activeTab === 'arena' || activeTab === 'chat' || activeTab === 'studio') && (
         <aside className="w-80 min-h-0 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0">
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -1216,20 +1382,22 @@ function Workspace() {
                 Persona Pool ({labelFilter ? `${personas.filter((p) => p.labels?.includes(labelFilter)).length}/` : ''}{personas.length})
               </span>
             </div>
-            <button
-              onClick={() => {
-                setEditingPersona({
-                  ...DEFAULT_NEW_PERSONA,
-                  id: undefined,
-                  name: 'New Persona',
-                });
-                setActiveTab('studio');
-              }}
-              className="flex items-center gap-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1.5 rounded-lg font-medium transition"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              New Persona
-            </button>
+            {canWritePersonas && (
+              <button
+                onClick={() => {
+                  openPersona({
+                    ...DEFAULT_NEW_PERSONA,
+                    id: undefined,
+                    name: 'New Persona',
+                  });
+                  setActiveTab('studio');
+                }}
+                className="flex items-center gap-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1.5 rounded-lg font-medium transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New Persona
+              </button>
+            )}
           </div>
 
           {Array.from(new Set(personas.flatMap((p) => p.labels ?? []))).length > 0 && (
@@ -1287,7 +1455,7 @@ function Workspace() {
               {activeTab === 'chat' && (
                 <button
                   onClick={() => handleStartChatSession()}
-                  disabled={selectedPersonaIds.length === 0}
+                  disabled={startingChat || selectedPersonaIds.length === 0}
                   className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white shadow transition"
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
@@ -1300,9 +1468,13 @@ function Workspace() {
           )}
 
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+            {!canReadPersonas && (
+              <p className="p-3 text-xs text-slate-500">Your account cannot list personas. Contact your workspace manager.</p>
+            )}
             {personas.filter((p) => !labelFilter || p.labels?.includes(labelFilter)).map((p) => {
               const isSelected = p.id ? selectedPersonaIds.includes(p.id) : false;
               const isEditing = activeTab === 'studio' && editingPersona.id === p.id;
+              const canEdit = canEditPersona(hasPermission, p);
               const memoryCount = p.memoryFacts?.length || 0;
               const secretCount = (p.memoryFacts || []).filter((f) => f.isConfidential).length;
 
@@ -1320,7 +1492,7 @@ function Workspace() {
                     if ((activeTab === 'arena' || activeTab === 'chat') && p.id) {
                       toggleSelectPersona(p.id);
                     } else {
-                      setEditingPersona(p);
+                      openPersona(p);
                     }
                   }}
                 >
@@ -1345,26 +1517,39 @@ function Workspace() {
                     </div>
 
                     <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                      {p.id && (
+                      {p.id && hasPermission('chat:use') && (
                         <button
                           onClick={() => handleStartChatSession([p.id!])}
+                          disabled={startingChat}
                           title={`Start 1-on-1 Chat with ${p.name}`}
-                          className="p-1.5 rounded-lg hover:bg-indigo-950/80 text-indigo-400 hover:text-indigo-200"
+                          className="p-1.5 rounded-lg disabled:opacity-40 hover:bg-indigo-950/80 text-indigo-400 hover:text-indigo-200"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
                         </button>
                       )}
-                      <button
-                        onClick={() => {
-                          setEditingPersona(p);
-                          setActiveTab('studio');
-                        }}
-                        title="Edit Persona Factors"
-                        className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                      {p.id && (
+                      {canWritePersonas && (
+                        <button
+                          onClick={() => {
+                            openPersona(p);
+                            setActiveTab('studio');
+                          }}
+                          title={canEdit ? 'Edit Persona Factors' : 'View package persona'}
+                          className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+                        >
+                          {canEdit ? <Edit3 className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                      {canClonePersona(hasPermission, p) && (
+                        <button
+                          onClick={() => handleClonePersona(p.id!)}
+                          disabled={cloningPersonaId !== null}
+                          title="Clone to an editable copy"
+                          className="p-1.5 rounded-lg hover:bg-slate-800 disabled:opacity-40 text-slate-400 hover:text-slate-200"
+                        >
+                          <CopyPlus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {p.id && canEdit && (
                         <button
                           onClick={() => handleDeletePersona(p.id!)}
                           title="Delete Persona"
@@ -1379,6 +1564,7 @@ function Workspace() {
                   <p className="mt-2 text-xs text-slate-300 line-clamp-2">{p.summaryTagline}</p>
 
                   <div className="mt-2.5 flex flex-wrap gap-1">
+                    {canWritePersonas && !canEdit && <ReadOnlyBadge canClone={canClonePersona(hasPermission, p)} />}
                     {memoryCount > 0 && (
                       <span className="text-[10px] px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
                         <Brain className="w-2.5 h-2.5" />
@@ -1418,7 +1604,11 @@ function Workspace() {
 
         {/* RIGHT MAIN AREA */}
         <main className="flex-1 min-w-0 overflow-y-auto">
-          {activeTab === 'dashboard' ? (
+          {activeTab === null ? (
+            <div className="h-full flex items-center justify-center p-8 text-center text-sm text-slate-400">
+              Your account has no access to any area. Contact your workspace manager.
+            </div>
+          ) : activeTab === 'dashboard' ? (
             /* ================= DASHBOARD VIEW (default home) ================= */
             <Dashboard labelFilter={labelFilter} onLabelFilterChange={setLabelFilter} />
           ) : activeTab === 'arena' ? (
@@ -1525,11 +1715,16 @@ function Workspace() {
                 <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
                   <div className="text-xs text-slate-400 flex items-center gap-2">
                     <Cpu className="w-4 h-4 text-indigo-400" />
-                    Active Engine:{' '}
-                    <strong className="text-slate-200">
-                      {provider} ({provider === 'Gemini' ? geminiModel : ollamaModel})
-                    </strong>
-                    <span>• Selected Personas: {selectedPersonaIds.length}</span>
+                    {canConfigureLlm && (
+                      <>
+                        Active Engine:{' '}
+                        <strong className="text-slate-200">
+                          {provider} ({provider === 'Gemini' ? geminiModel : ollamaModel})
+                        </strong>
+                        <span>•</span>
+                      </>
+                    )}
+                    <span>Selected Personas: {selectedPersonaIds.length}</span>
                   </div>
 
                   <button
@@ -1718,7 +1913,7 @@ function Workspace() {
                   </div>
                   <button
                     onClick={() => handleStartChatSession()}
-                    disabled={selectedPersonaIds.length === 0}
+                    disabled={startingChat || selectedPersonaIds.length === 0}
                     title="Start new chat with selected personas from left pool"
                     className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1"
                   >
@@ -1838,11 +2033,11 @@ function Workspace() {
                     <p className="text-xs text-slate-400 leading-relaxed">
                       Select <strong>1 persona</strong> in the left Persona Pool for a private 1-on-1 conversation (where secrets you confide are stored as{' '}
                       <span className="text-amber-300 font-medium">🔒 Confidential 1:1 Memories</span>), or select{' '}
-                      <strong>multiple personas</strong> for a Group Chat where personas remember their past 1-on-1 memories with you without betraying your private secrets to other group members.
+                      <strong>multiple personas</strong> for a Group Chat where personas remember past 1-on-1 chats without revealing confidential memories to the other personas. Memories are shared with everyone in your workspace, so your teammates can see them.
                     </p>
                     <button
                       onClick={() => handleStartChatSession()}
-                      disabled={selectedPersonaIds.length === 0}
+                      disabled={startingChat || selectedPersonaIds.length === 0}
                       className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-semibold text-white shadow-lg shadow-indigo-600/20 flex items-center gap-2"
                     >
                       <Plus className="w-4 h-4" />
@@ -1854,10 +2049,11 @@ function Workspace() {
                 ) : (
                   <>
                     {/* Chat Room Top Header */}
-                    <div className="px-5 py-3 border-b border-slate-800 bg-slate-900/70 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div className="flex -space-x-1.5">
-                          {activeChatSession.participants.map((p) => (
+                    {/* Every line is cut to one row: in a large group this header would otherwise push the composer out of view. */}
+                    <div className="shrink-0 px-5 py-3 border-b border-slate-800 bg-slate-900/70 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0 max-w-full">
+                        <div className="flex items-center -space-x-1.5 shrink-0">
+                          {activeChatSession.participants.slice(0, MAX_HEADER_AVATARS).map((p) => (
                             <span
                               key={p.personaId}
                               className="text-2xl inline-block"
@@ -1866,14 +2062,33 @@ function Workspace() {
                               {p.avatarEmoji}
                             </span>
                           ))}
+                          {activeChatSession.participants.length > MAX_HEADER_AVATARS && (
+                            <span
+                              className="text-[11px] text-slate-400 pl-2.5"
+                              title={activeChatSession.participants
+                                .slice(MAX_HEADER_AVATARS)
+                                .map((p) => p.name)
+                                .join(', ')}
+                            >
+                              +{activeChatSession.participants.length - MAX_HEADER_AVATARS}
+                            </span>
+                          )}
                         </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <h3 className="text-sm font-bold text-slate-100">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <h3
+                              className="text-sm font-bold text-slate-100 truncate max-w-full"
+                              title={activeChatSession.title}
+                            >
                               {activeChatSession.title}
                             </h3>
                             <span
-                              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 ${
+                              title={
+                                activeChatSession.isGroupChat
+                                  ? 'Personas do not reveal confidential 1:1 memories to each other'
+                                  : 'Only you can open this chat'
+                              }
+                              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 max-w-full whitespace-nowrap overflow-hidden ${
                                 activeChatSession.isGroupChat
                                   ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
                                   : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -1881,31 +2096,38 @@ function Workspace() {
                             >
                               {activeChatSession.isGroupChat ? (
                                 <>
-                                  <ShieldCheck className="w-3 h-3" />
+                                  <ShieldCheck className="w-3 h-3 shrink-0" />
                                   Group Room • 1:1 Secrets Protected
                                 </>
                               ) : (
                                 <>
-                                  <Lock className="w-3 h-3" />
+                                  <Lock className="w-3 h-3 shrink-0" />
                                   Private 1-on-1 Room
                                 </>
                               )}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-400">
+                          <p
+                            className="text-[11px] text-slate-400 truncate"
+                            title={activeChatSession.participants.map((p) => p.name).join(', ')}
+                          >
                             Participants:{' '}
                             {activeChatSession.participants.map((p) => p.name).join(', ')}
                           </p>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 min-w-0 max-w-full">
                         {/* Cumulative Session Token Spend + Live Optimization Badge */}
                         <div
-                          className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] flex items-center gap-2.5"
-                          title="Cumulative tokens spent in this chat session & active context window optimization"
+                          className="min-w-0 overflow-hidden whitespace-nowrap px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] flex items-center gap-2.5"
+                          title={`Tokens spent in this chat: ${(
+                            activeChatSession.contextMetrics?.sessionTotalTokensSpent || 0
+                          ).toLocaleString()}. Next context window: ~${
+                            activeChatSession.contextMetrics?.estimatedPromptTokens || 0
+                          } tokens (${activeChatSession.contextMetrics?.savedPercentage || 0}% saved).`}
                         >
-                          <Zap className="w-3.5 h-3.5 text-amber-400" />
+                          <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           <span className="text-slate-300">
                             Chat Spent:{' '}
                             <strong className="text-amber-300">
@@ -1925,7 +2147,7 @@ function Workspace() {
 
                         <button
                           onClick={() => setShowMemoryInspector((prev) => !prev)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition ${
+                          className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition ${
                             showMemoryInspector
                               ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
                               : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -1939,8 +2161,8 @@ function Workspace() {
 
                     {/* Newly Learned Memory Notification Banner */}
                     {recentMemoryBanner.length > 0 && (
-                      <div className="px-5 py-2 bg-indigo-950/60 border-b border-indigo-500/30 flex items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-2 text-indigo-200 flex-wrap">
+                      <div className="shrink-0 max-h-24 overflow-y-auto px-5 py-2 bg-indigo-950/60 border-b border-indigo-500/30 flex items-start justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 text-indigo-200 flex-wrap min-w-0">
                           <Brain className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                           <span className="font-semibold">New Persona Memory Stored:</span>
                           {recentMemoryBanner.map((fact) => (
@@ -2027,8 +2249,8 @@ function Workspace() {
                           </p>
                           <p>
                             {activeChatSession.isGroupChat
-                              ? 'In Group Chat mode, personas remember what they learned about you in past 1-on-1 chats, while keeping your 1-on-1 secrets strictly confidential from other personas.'
-                              : 'Anything you share in this 1-on-1 chat will be remembered by this persona across future 1-on-1 and Group chats.'}
+                              ? 'In Group Chat mode, personas remember what they learned about you in past 1-on-1 chats, while keeping your 1-on-1 secrets confidential from the other personas. Everyone in your workspace can see stored memories.'
+                              : 'Anything you share in this 1-on-1 chat will be remembered by this persona across future 1-on-1 and Group chats, for everyone in your workspace.'}
                           </p>
                         </div>
                       ) : (
@@ -2208,7 +2430,7 @@ function Workspace() {
                                     <button
                                       key={other.personaId}
                                       type="button"
-                                      disabled={chatSending}
+                                      disabled={chatSending || chatUnavailable}
                                       onClick={() =>
                                         handleTriggerPersonaReplyToMessage(msg, [other.personaId])
                                       }
@@ -2229,10 +2451,39 @@ function Workspace() {
                       <div ref={chatEndRef} />
                     </div>
 
+                    {chatUnavailable && (
+                      <div
+                        role="status"
+                        className="shrink-0 px-5 py-2.5 border-t border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs flex items-start gap-2"
+                      >
+                        <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <p className="flex-1 min-w-0">
+                          <span
+                            className="line-clamp-2"
+                            title={missingParticipants.map((p) => p.name).join(', ') || undefined}
+                          >
+                            {activeChatSession.isGroupChat
+                              ? `No longer active in your workspace: ${
+                                  missingParticipants.map((p) => p.name).join(', ') || 'a participant'
+                                }.`
+                              : "This persona's package is no longer active in your workspace."}
+                          </span>
+                          You can still read or delete this chat.{' '}
+                          <button
+                            type="button"
+                            // Without the list only the server can tell, so the next message has to find out.
+                            onClick={() => (canReadPersonas ? refreshPersonas() : setUnavailableSessionIds(new Set()))}
+                            className="underline hover:text-white">
+                            Check again
+                          </button>
+                        </p>
+                      </div>
+                    )}
+
                     {/* Message Composer Footer */}
                     <form
                       onSubmit={handleSendChatMessage}
-                      className="p-4 border-t border-slate-800 bg-slate-900/80 space-y-2.5"
+                      className="shrink-0 p-4 border-t border-slate-800 bg-slate-900/80 space-y-2.5"
                     >
                       {/* Selected Target Message Banner (Reply-To Selector) */}
                       {replyToMessage && (
@@ -2262,7 +2513,7 @@ function Workspace() {
 
                       {/* Group Chat Target Responder Selector */}
                       {(activeChatSession.isGroupChat || replyToMessage) && (
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs max-h-24 overflow-y-auto">
                           <span className="text-[11px] text-slate-400 mr-1">
                             Who replies in this turn:
                           </span>
@@ -2303,7 +2554,7 @@ function Workspace() {
                           type="text"
                           value={chatInput}
                           onChange={(e) => setChatInput(e.target.value)}
-                          disabled={chatSending}
+                          disabled={chatSending || chatUnavailable}
                           placeholder={
                             replyToMessage
                               ? `Add a comment, or leave blank & click button to let selected persona(s) reply directly to ${
@@ -2315,11 +2566,11 @@ function Workspace() {
                               ? `Message ${activeChatSession.participants.map((p) => p.name).join(', ')}...`
                               : `Message ${activeChatSession.participants[0]?.name || 'Persona'}...`
                           }
-                          className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                          className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                         />
                         <button
                           type="submit"
-                          disabled={chatSending || (!chatInput.trim() && !replyToMessage)}
+                          disabled={chatSending || chatUnavailable || (!chatInput.trim() && !replyToMessage)}
                           className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white flex items-center gap-2 shadow-lg shadow-indigo-600/20 transition max-w-[60%]"
                         >
                           <Send className="w-4 h-4 shrink-0" />
@@ -2356,6 +2607,7 @@ function Workspace() {
                       <p className="text-[11px] text-slate-400">
                         Cross-Session Recall & Token Optimization
                       </p>
+                      <p className="text-[11px] text-amber-300/90 mt-1">Shared with everyone in your workspace.</p>
                     </div>
                   </div>
 
@@ -2432,6 +2684,7 @@ function Workspace() {
                       onClick={handleCompactSession}
                       disabled={
                         compactingMemory ||
+                        chatUnavailable ||
                         (activeChatSession.totalMessagesCount ??
                           activeChatSession.contextMetrics?.totalMessageCount ??
                           activeChatSession.messages.length) -
@@ -2463,7 +2716,8 @@ function Workspace() {
                     )}
                   </div>
 
-                  {/* Card 3: Each Participating Persona's Cross-Session Memory Vault */}
+                  {/* Card 3: Each Participating Persona's Cross-Session Memory Vault (comes with the persona list) */}
+                  {canReadPersonas && (
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-slate-200">
@@ -2533,21 +2787,27 @@ function Workspace() {
                                         </>
                                       )}
                                     </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleDeletePersonaMemoryFact(part.personaId, f.id)
-                                      }
-                                      title="Forget this memory"
-                                      className="text-slate-500 hover:text-red-400"
-                                    >
-                                      ×
-                                    </button>
+                                    {canDeleteFact(hasPermission, user?.id ?? '', f) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeletePersonaMemoryFact(part.personaId, f.id)
+                                        }
+                                        title={
+                                          f.ownerUserId === user?.id
+                                            ? 'Forget this memory'
+                                            : 'Forget this memory (added by a teammate)'
+                                        }
+                                        className="text-slate-500 hover:text-red-400"
+                                      >
+                                        ×
+                                      </button>
+                                    )}
                                   </div>
                                   <p className="leading-relaxed">{f.fact}</p>
                                   {f.isConfidential && activeChatSession.isGroupChat && (
                                     <p className="text-[10px] text-amber-300/80 italic">
-                                      Protected: {part.name} remembers this internally but will never reveal it to other group members.
+                                      Protected: {part.name} remembers this internally but will never reveal it to the other personas.
                                     </p>
                                   )}
                                 </div>
@@ -2558,31 +2818,59 @@ function Workspace() {
                       );
                     })}
                   </div>
+                  )}
                 </div>
               )}
             </div>
+          ) : activeTab === 'tenant-admin' ? (
+            <TenantAdminPanel onPersonasChanged={refreshPersonas} onNotice={setNotice} />
+          ) : activeTab === 'platform-admin' ? (
+            <PlatformAdminPanel onPersonasChanged={refreshPersonas} onNotice={setNotice} />
           ) : (
             /* ================= PERSONA STUDIO (BUILDER + JSON/MD) ================= */
             <div className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
               {/* LEFT 7 COLUMNS: FACTOR BUILDER FORM */}
               <div className="lg:col-span-7 space-y-6">
-                <div className="flex items-center justify-between bg-slate-900/90 border border-slate-800 rounded-2xl p-4">
+                <div className="flex items-center justify-between gap-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-4">
                   <div>
-                    <h2 className="text-base font-bold text-slate-100">
+                    <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
                       Persona Factors & Developmental Tree
+                      {!canEditCurrent && <ReadOnlyBadge canClone={canCloneCurrent} />}
                     </h2>
                     <p className="text-xs text-slate-400">
-                      All demographic, financial, and psychological factors compile into the System Prompt on the right in real time.
+                      {canEditCurrent
+                        ? 'All demographic, financial, and psychological factors compile into the System Prompt on the right in real time.'
+                        : `This persona comes with a package and cannot be changed here.${
+                            canCloneCurrent ? ' Clone it to make an editable copy.' : ''
+                          }`}
                     </p>
+                    {isPlatformContext && editingPersona.scope !== 'tenant' && (
+                      <p className="text-xs text-amber-300 mt-1">
+                        Global persona: changes reach all tenants with this package.
+                      </p>
+                    )}
                   </div>
-                  <button
-                    onClick={handleSavePersona}
-                    disabled={savingPersona}
-                    className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 transition"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    {savingPersona ? 'Saving...' : 'Save Persona'}
-                  </button>
+                  {canEditCurrent ? (
+                    <button
+                      onClick={handleSavePersona}
+                      disabled={savingPersona}
+                      className="shrink-0 flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 transition"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {savingPersona ? 'Saving...' : 'Save Persona'}
+                    </button>
+                  ) : (
+                    canCloneCurrent && (
+                      <button
+                        onClick={() => handleClonePersona(editingPersona.id!)}
+                        disabled={cloningPersonaId !== null}
+                        className="shrink-0 flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-indigo-600/20 transition"
+                      >
+                        <CopyPlus className="w-4 h-4" />
+                        {cloningPersonaId === editingPersona.id ? 'Cloning...' : 'Clone to Edit'}
+                      </button>
+                    )
+                  )}
                 </div>
 
                 {saveMessage && (
@@ -2591,6 +2879,7 @@ function Workspace() {
                   </div>
                 )}
 
+                <fieldset disabled={!canEditCurrent} className="space-y-6 min-w-0 disabled:opacity-70">
                 {/* 1. CORE DEMOGRAPHICS */}
                 <section className="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
                   <h3 className="text-sm font-bold text-indigo-400 uppercase tracking-wider">
@@ -2630,6 +2919,13 @@ function Workspace() {
                       </div>
                     </div>
                   </div>
+
+                  <LabelsField
+                    key={editingPersona.id ?? 'new'}
+                    labels={editingPersona.labels ?? []}
+                    onChange={(labels) => setEditingPersona({ ...editingPersona, labels })}
+                    packages={picksPackages && editingPersona.scope !== 'tenant' ? packages : undefined}
+                  />
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
@@ -3307,6 +3603,7 @@ function Workspace() {
                     ))}
                   </div>
                 </section>
+                </fieldset>
               </div>
 
               {/* RIGHT 5 COLUMNS: LIVE HYBRID OUTPUT (MARKDOWN SYSTEM PROMPT + JSON DNA) */}
@@ -3484,7 +3781,7 @@ function Workspace() {
       )}
 
       {/* LLM & CONNECTION SETTINGS MODAL */}
-      {showSettingsModal && (
+      {canConfigureLlm && showSettingsModal && (
         <div
           className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setShowSettingsModal(false)}
@@ -3636,11 +3933,19 @@ function Workspace() {
                   <div>
                     <h4 className="font-bold text-amber-300 flex items-center gap-1.5">
                       <span>{warn.avatarEmoji}</span>
-                      <span>{warn.personaName} • LLM Warning</span>
+                      <span>
+                        {warn.personaId === 'system'
+                          ? warn.personaName
+                          : canConfigureLlm
+                          ? `${warn.personaName} • LLM Warning`
+                          : `${warn.personaName} could not reply`}
+                      </span>
                     </h4>
-                    <span className="text-[10px] text-slate-400">
-                      Provider: {warn.provider} ({warn.model})
-                    </span>
+                    {canConfigureLlm && (
+                      <span className="text-[10px] text-slate-400">
+                        Provider: {warn.provider} ({warn.model})
+                      </span>
+                    )}
                   </div>
                 </div>
                 <button
@@ -3659,53 +3964,55 @@ function Workspace() {
                 {warn.errorMessage}
               </p>
 
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
-                {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.1-flash-lite' && (
+              {canConfigureLlm && (
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                  {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.1-flash-lite' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGeminiModel('gemini-3.1-flash-lite');
+                        localStorage.setItem('personalab_gemini_model', 'gemini-3.1-flash-lite');
+                        setChatToastWarnings([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                    >
+                      Switch to gemini-3.1-flash-lite
+                    </button>
+                  )}
+                  {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.5-flash-lite' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGeminiModel('gemini-3.5-flash-lite');
+                        localStorage.setItem('personalab_gemini_model', 'gemini-3.5-flash-lite');
+                        setChatToastWarnings([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 font-semibold text-[11px] transition"
+                    >
+                      Switch to gemini-3.5-flash-lite
+                    </button>
+                  )}
+                  {provider !== 'Ollama' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProvider('Ollama');
+                        setChatToastWarnings([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                    >
+                      Switch to Local Ollama
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setGeminiModel('gemini-3.1-flash-lite');
-                      localStorage.setItem('personalab_gemini_model', 'gemini-3.1-flash-lite');
-                      setChatToastWarnings([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                    onClick={() => setShowSettingsModal(true)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition"
                   >
-                    Switch to gemini-3.1-flash-lite
+                    Model Settings
                   </button>
-                )}
-                {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.5-flash-lite' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setGeminiModel('gemini-3.5-flash-lite');
-                      localStorage.setItem('personalab_gemini_model', 'gemini-3.5-flash-lite');
-                      setChatToastWarnings([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 font-semibold text-[11px] transition"
-                  >
-                    Switch to gemini-3.5-flash-lite
-                  </button>
-                )}
-                {provider !== 'Ollama' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProvider('Ollama');
-                      setChatToastWarnings([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
-                  >
-                    Switch to Local Ollama
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowSettingsModal(true)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition"
-                >
-                  Model Settings
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           ))}
         </div>

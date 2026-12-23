@@ -6,6 +6,8 @@ import { AuthSession } from '../types';
 export class ApiError extends Error {
   status: number;
   code?: string;
+  /** The server sent no text of its own; the message is only a stand-in. */
+  isGeneric = false;
 
   constructor(status: number, message: string, code?: string) {
     super(message);
@@ -354,7 +356,7 @@ export async function apiVoid(path: string, init?: ApiInit): Promise<void> {
 
 /** Parses {error, code}; tolerates an empty or non-JSON body. */
 export async function readApiError(res: Response): Promise<ApiError> {
-  let message = `Request failed (HTTP ${res.status}).`;
+  let message: string | undefined;
   let code: string | undefined;
   try {
     const data = await res.json();
@@ -363,7 +365,14 @@ export async function readApiError(res: Response): Promise<ApiError> {
   } catch (err) {
     if (isAbortError(err)) throw err;
   }
-  return new ApiError(res.status, message, code);
+  const error = new ApiError(res.status, message ?? `Request failed (HTTP ${res.status}).`, code);
+  error.isGeneric = message === undefined;
+  return error;
+}
+
+/** Text for the user from anything a request can throw. */
+export function errorText(err: unknown): string {
+  return err instanceof ApiError ? err.message : 'Could not reach the server. Please try again.';
 }
 
 export function isAbortError(e: unknown): boolean {

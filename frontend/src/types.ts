@@ -34,6 +34,32 @@ export interface Tenant {
   updatedAtUtc: string;
 }
 
+export interface TenantUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: 'manager' | 'user';
+  isActive: boolean;
+  lastLoginAtUtc: string | null;
+  createdAtUtc: string;
+}
+
+/** The key equals the persona label that puts a global persona into the package. */
+export interface PersonaPackage {
+  key: string;
+  displayName: string;
+  description: string;
+  category: string;
+  isPublished: boolean;
+  isDefaultIncluded: boolean;
+  personaCount: number;
+  updatedAtUtc: string;
+}
+
+export interface TenantPackage extends PersonaPackage {
+  isEnabled: boolean;
+}
+
 // ================= PERSONAS =================
 
 export interface DemographicsSection {
