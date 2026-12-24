@@ -224,7 +224,16 @@ public class AuthService
             return RefreshStatus.Conflict;
         }
 
-        _logger.LogWarning("Revoked refresh token reused for user {UserId}; revoking its token family.", token.UserId);
+        if (token.ReplacedByTokenId != null)
+        {
+            _logger.LogWarning("Rotated refresh token reused for user {UserId}; revoking its token family.", token.UserId);
+        }
+        else
+        {
+            // Ended by a sign-out, password reset or access change, not rotated: an open tab simply tries again
+            _logger.LogInformation("Refresh refused for user {UserId}: the session was ended.", token.UserId);
+        }
+
         await _users.RevokeFamilyAsync(token.TokenFamilyId, ct);
         return RefreshStatus.Invalid;
     }
