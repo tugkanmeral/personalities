@@ -4,6 +4,9 @@
     "name": "Ethan Carter",
     "avatarEmoji": "🏍️",
     "summaryTagline": "35yo, Male • Senior Embedded Systems & Software Engineer, Amateur Track Rider",
+    "labels": [
+      "starter-pack"
+    ],
     "demographics": {
       "age": 35,
       "gender": "Male",
@@ -44,6 +47,9 @@
     "name": "Lily Parker",
     "avatarEmoji": "🎀",
     "summaryTagline": "7yo • 1st Grade Elementary Student",
+    "labels": [
+      "starter-pack"
+    ],
     "demographics": {
       "age": 7,
       "gender": "Female",
@@ -85,6 +91,9 @@
     "name": "Arthur Vance",
     "avatarEmoji": "📰",
     "summaryTagline": "58yo, Male • Retired Bank Branch Manager",
+    "labels": [
+      "starter-pack"
+    ],
     "demographics": {
       "age": 58,
       "gender": "Male",

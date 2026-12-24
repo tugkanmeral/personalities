@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Personalities.Api.Models;
 
 // ================= DASHBOARD: CACHED READ MODELS =================
@@ -23,6 +25,7 @@ public class PersonaDemographicRow
 public class ChatSessionTokenRow
 {
     public string Id { get; set; } = string.Empty;
+    public string? OwnerUserId { get; set; }
     public string Title { get; set; } = string.Empty;
     public bool IsGroupChat { get; set; }
     public List<ChatParticipant> Participants { get; set; } = new();
@@ -163,6 +166,11 @@ public class ModelTokenUsage
 public class SessionTokenUsage
 {
     public string SessionId { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string? OwnerUserId { get; set; }
+
+    /// <summary>Replaced by a generic text for sessions of other users.</summary>
     public string Title { get; set; } = string.Empty;
     public bool IsGroupChat { get; set; }
     public List<ChatParticipant> Participants { get; set; } = new();

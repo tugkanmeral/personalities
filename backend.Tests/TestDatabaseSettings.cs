@@ -12,14 +12,6 @@ public static class TestDatabaseSettings
     public const string RequiredPrefix = "PersonalitiesTest_";
     public const int MaxNameLength = 38;
 
-    /// <summary>Uses the database named by the environment; it must be a test database.</summary>
-    public static MongoDbSettings Load()
-    {
-        var settings = Read();
-        RequireTestDatabase(settings.DatabaseName);
-        return settings;
-    }
-
     /// <summary>Uses the configured connection string with the given test database.</summary>
     public static MongoDbSettings ForDatabase(string databaseName)
     {
@@ -38,7 +30,7 @@ public static class TestDatabaseSettings
         {
             throw new InvalidOperationException(
                 $"Refusing to use a non-test database. The name must start with '{RequiredPrefix}' and have at " +
-                $"most {MaxNameLength} characters (MongoDbSettings__DatabaseName).");
+                $"most {MaxNameLength} characters.");
         }
     }
 

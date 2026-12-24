@@ -34,6 +34,13 @@ public class MongoContext
     /// <summary>After a failure, callers fail immediately for this long instead of queueing up on timeouts.</summary>
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(3);
 
+    /// <summary>
+    /// The network drops idle connections, and the driver does not retry multi-document updates and deletes on
+    /// them. Measured against Atlas: up to 12 of 12 such commands failed after 25-50 s idle without this limit,
+    /// none with it.
+    /// </summary>
+    private static readonly TimeSpan MaxConnectionIdleTime = TimeSpan.FromSeconds(10);
+
     private readonly MongoDbSettings _settings;
     private readonly IReadOnlyList<IMongoInitializer> _initializers;
     private readonly TimeProvider _time;
@@ -81,11 +88,16 @@ public class MongoContext
             try
             {
                 var database = (_client ??= CreateClient()).GetDatabase(_settings.DatabaseName);
-                await database.RunCommandAsync((Command<BsonDocument>)"{ping:1}", cancellationToken: ct);
-
-                foreach (var initializer in _initializers)
+                try
                 {
-                    await initializer.InitializeAsync(database, ct);
+                    await InitializeAsync(database, ct);
+                }
+                catch (Exception ex) when (IsLostConnection(ex) && !ct.IsCancellationRequested)
+                {
+                    // The network may have dropped a pooled connection, and the driver does not retry ping or
+                    // createIndexes. The initializers are idempotent, so start over once on a new connection.
+                    _logger.LogInformation("Lost a MongoDB connection during initialization; retrying once.");
+                    await InitializeAsync(database, ct);
                 }
 
                 _database = database;
@@ -109,12 +121,27 @@ public class MongoContext
         }
     }
 
+    private async Task InitializeAsync(IMongoDatabase database, CancellationToken ct)
+    {
+        await database.RunCommandAsync((Command<BsonDocument>)"{ping:1}", cancellationToken: ct);
+
+        foreach (var initializer in _initializers)
+        {
+            await initializer.InitializeAsync(database, ct);
+        }
+    }
+
+    // An unreachable server is a TimeoutException instead, after the full server selection timeout.
+    private static bool IsLostConnection(Exception ex) =>
+        ex is MongoConnectionException and not MongoAuthenticationException or MongoConnectionPoolPausedException;
+
     private MongoClient CreateClient()
     {
         // Can perform DNS lookups for mongodb+srv and throw, so it must stay inside the guarded attempt.
         var clientSettings = MongoClientSettings.FromUrl(MongoUrl.Create(_settings.ConnectionString));
         clientSettings.ServerSelectionTimeout = ConnectTimeout;
         clientSettings.ConnectTimeout = ConnectTimeout;
+        clientSettings.MaxConnectionIdleTime = MaxConnectionIdleTime;
         return new MongoClient(clientSettings);
     }
 }

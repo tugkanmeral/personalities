@@ -8,7 +8,7 @@ namespace Personalities.Api.Repositories;
 /// <summary>The tenant's user lock could not be acquired in time.</summary>
 public class TenantBusyException : Exception
 {
-    public TenantBusyException() : base("The tenant is locked by another user change.")
+    public TenantBusyException() : base("The tenant is locked by another change.")
     {
     }
 }
@@ -64,7 +64,7 @@ public class TenantRepository
     }
 
     /// <summary>
-    /// Serializes "count, then write" rules (MaxUsers, last manager) per tenant with a short lease on the tenant
+    /// Serializes "count, then write" rules (MaxUsers, last manager, MaxCustomPersonas) per tenant with a short lease on the tenant
     /// document, because transactions are not available on a standalone MongoDB. Dispose to release.
     /// Returns null if the tenant does not exist; throws TenantBusyException if the lock stays taken.
     /// </summary>
@@ -126,6 +126,19 @@ public class TenantRepository
             ? Builders<PersonaPackage>.Filter.Eq(x => x.IsPublished, true)
             : FilterDefinition<PersonaPackage>.Empty;
         return await packages.Find(filter).SortByDescending(x => x.UpdatedAtUtc).ToListAsync(ct);
+    }
+
+    /// <summary>The given keys that belong to a published package.</summary>
+    public async Task<List<string>> GetPublishedKeysAsync(IReadOnlyCollection<string> keys, CancellationToken ct)
+    {
+        if (keys.Count == 0)
+        {
+            return new List<string>();
+        }
+
+        // Uses built-in _id_ unique index
+        var packages = await PackagesAsync(ct);
+        return await packages.Find(x => keys.Contains(x.Id) && x.IsPublished).Project(x => x.Id).ToListAsync(ct);
     }
 
     /// <summary>Returns false when the package key already exists.</summary>

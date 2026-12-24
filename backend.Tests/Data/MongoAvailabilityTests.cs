@@ -4,6 +4,9 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Clusters;
+using MongoDB.Driver.Core.Connections;
+using MongoDB.Driver.Core.Servers;
 using Personalities.Api.Configuration;
 using Personalities.Api.Models;
 using Personalities.Api.Repositories;
@@ -139,6 +142,43 @@ public class MongoAvailabilityTests(ApiFixture api)
         Assert.True(context.IsReady);
         await context.GetDatabaseAsync();
         Assert.Equal(2, initializer.Calls);
+    }
+
+    [Theory]
+    [InlineData(1, false, 2, true)] // one lost connection is invisible to the caller
+    [InlineData(int.MaxValue, false, 2, false)] // only one retry
+    [InlineData(1, true, 1, false)] // wrong credentials do not get better
+    public async Task LostConnection_IsRetriedOnce_WithinTheSameAttempt(
+        int failures, bool authentication, int expectedCalls, bool ready)
+    {
+        var connection = new ConnectionId(new ServerId(new ClusterId(1), new DnsEndPoint("localhost", 1)));
+        var time = new OffsetTimeProvider();
+        var initializer = new SwitchableInitializer
+        {
+            OnRun = () =>
+            {
+                if (failures-- > 0)
+                {
+                    throw authentication
+                        ? new MongoAuthenticationException(connection, "Simulated wrong password")
+                        : new MongoConnectionException(connection, "Simulated lost connection");
+                }
+            }
+        };
+        var context = Context(time, initializer);
+
+        if (ready)
+        {
+            await context.GetDatabaseAsync();
+        }
+        else
+        {
+            await Assert.ThrowsAsync<MongoUnavailableException>(() => context.GetDatabaseAsync());
+            await Assert.ThrowsAsync<MongoUnavailableException>(() => context.GetDatabaseAsync()); // fails fast
+        }
+
+        Assert.Equal(expectedCalls, initializer.Calls);
+        Assert.Equal(ready, context.IsReady);
     }
 
     [Fact]

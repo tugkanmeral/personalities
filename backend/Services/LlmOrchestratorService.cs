@@ -218,6 +218,23 @@ public class LlmOrchestratorService
         var personasWithFactInTurn = new HashSet<string>();
         var publicGroupFactsInTurn = new List<(string SpeakerId, string FactText)>();
 
+        // A storage failure is not an LLM error: the reply is already paid for, so only the fact is lost. If the
+        // database is really down, saving the chat afterwards fails the request.
+        async Task<PersonaMemoryFact?> TryStoreFactAsync(PersonaMemoryFact fact)
+        {
+            try
+            {
+                return await onNewMemoryFactAsync(fact.PersonaId, fact);
+            }
+            catch (Exception ex)
+            {
+                // Only the type: driver messages can quote the document
+                _logger.LogError("Could not store a memory fact of persona {PersonaId} ({ExceptionType}).",
+                    fact.PersonaId, ex.GetType().Name);
+                return null;
+            }
+        }
+
         // Clean any legacy error messages that may have been persisted previously
         session.Messages.RemoveAll(m => m.HasError || (m.Content != null && m.Content.StartsWith("[LLM Connection Error")));
 
@@ -298,7 +315,7 @@ public class LlmOrchestratorService
                         CreatedAtUtc = DateTime.UtcNow
                     };
 
-                    var savedFact = await onNewMemoryFactAsync(speaker.Id, factCandidate);
+                    var savedFact = await TryStoreFactAsync(factCandidate);
                     if (savedFact != null)
                     {
                         assistantMsg.ExtractedMemoryFact = savedFact;
@@ -366,7 +383,7 @@ public class LlmOrchestratorService
                         CreatedAtUtc = DateTime.UtcNow
                     };
 
-                    await onNewMemoryFactAsync(witness.Id, witnessFactCandidate);
+                    await TryStoreFactAsync(witnessFactCandidate);
                 }
             }
         }

@@ -15,9 +15,12 @@ builder.Services.Configure<LlmSettings>(
 
 builder.Services.AddSingleton<PersonaCompilerService>();
 builder.Services.AddSingleton<FactorCatalogService>();
-builder.Services.AddSingleton<PersonaRepository>();
 builder.Services.AddMemoryCache();
 builder.Services.AddPersonaLabAuth();
+builder.Services.AddSingleton<IMongoInitializer, PersonaDataInitializer>();
+builder.Services.AddSingleton<PersonaMemoryRepository>();
+builder.Services.AddSingleton<PersonaRepository>();
+builder.Services.AddSingleton<ChatRepository>();
 builder.Services.AddSingleton<DashboardService>();
 builder.Services.AddHttpClient<LlmOrchestratorService>()
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
@@ -70,12 +73,15 @@ app.MapAuthEndpoints();
 
 // 1. System & Connection Status
 app.MapGet("/api/status", async (
-    PersonaRepository repo,
+    ICurrentUserContext user,
+    PersonaRepository personas,
+    MongoContext mongo,
     LlmOrchestratorService orchestrator,
     IOptions<LlmSettings> llmOptions,
-    IOptions<MongoDbSettings> mongoOptions) =>
+    IOptions<MongoDbSettings> mongoOptions,
+    CancellationToken ct) =>
 {
-    var personas = await repo.GetAllAsync();
+    var personaCount = await personas.CountVisibleAsync(user.ToScope(), ct);
     var llm = llmOptions.Value;
     var hasGeminiKey = !string.IsNullOrWhiteSpace(llm.Gemini.ApiKey) ||
                        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
@@ -83,9 +89,9 @@ app.MapGet("/api/status", async (
 
     return Results.Ok(new
     {
-        mongoConnected = repo.IsMongoConnected,
+        mongoConnected = mongo.IsReady,
         databaseName = mongoOptions.Value.DatabaseName,
-        personaCount = personas.Count,
+        personaCount,
         defaultProvider = llm.DefaultProvider,
         geminiConfigured = hasGeminiKey,
         geminiDefaultModel = llm.Gemini.DefaultModel,
@@ -96,15 +102,17 @@ app.MapGet("/api/status", async (
 });
 
 // 1b. Dashboard (served from DashboardService's in-memory cache; storage is only read on cold/invalidated cache)
-app.MapGet("/api/dashboard/demographics", async (string? label, bool? refresh, DashboardService dashboard) =>
+app.MapGet("/api/dashboard/demographics", async (
+    string? label, bool? refresh, ICurrentUserContext user, DashboardService dashboard) =>
 {
-    var result = await dashboard.GetDemographicsAsync(label, refresh ?? false);
+    var result = await dashboard.GetDemographicsAsync(user.ToScope(), label, refresh ?? false);
     return Results.Ok(result);
 });
 
-app.MapGet("/api/dashboard/token-usage", async (bool? refresh, DashboardService dashboard) =>
+app.MapGet("/api/dashboard/token-usage", async (
+    bool? refresh, ICurrentUserContext user, DashboardService dashboard) =>
 {
-    var result = await dashboard.GetTokenUsageAsync(refresh ?? false);
+    var result = await dashboard.GetTokenUsageAsync(user.ToScope(), refresh ?? false);
     return Results.Ok(result);
 });
 
@@ -115,80 +123,116 @@ app.MapGet("/api/factors/catalog", (FactorCatalogService catalogService) =>
 });
 
 // 3. Persona List & CRUD Operations
-app.MapGet("/api/personas", async (string? label, PersonaRepository repo) =>
+// Every handler turns the caller into a TenantScope once; the repositories only return and change what it allows.
+app.MapGet("/api/personas", async (
+    string? label, ICurrentUserContext user, PersonaRepository personas, CancellationToken ct) =>
 {
-    var list = await repo.GetAllAsync(label);
+    var list = await personas.ListVisibleAsync(user.ToScope(), label, ct);
     return Results.Ok(list);
 });
 
-app.MapGet("/api/personas/{id}", async (string id, PersonaRepository repo) =>
+app.MapGet("/api/personas/{id}", async (
+    string id, ICurrentUserContext user, PersonaRepository personas, CancellationToken ct) =>
 {
-    var persona = await repo.GetByIdAsync(id);
-    return persona is not null ? Results.Ok(persona) : Results.NotFound();
+    var persona = await personas.GetVisibleAsync(user.ToScope(), id, ct);
+    return persona is not null ? Results.Ok(persona) : PersonaNotFound();
 });
 
-app.MapPost("/api/personas", async (PersonaCharacter persona, PersonaRepository repo) =>
+app.MapPost("/api/personas", async (
+    PersonaInput input, ICurrentUserContext user, PersonaRepository personas, CancellationToken ct) =>
 {
-    if (string.IsNullOrWhiteSpace(persona.Name))
+    if (string.IsNullOrWhiteSpace(input.Name))
     {
-        return Results.BadRequest(new { error = "Persona name is required." });
+        return Error(StatusCodes.Status400BadRequest, "Persona name is required.", "validation_error");
     }
 
-    var saved = await repo.UpsertAsync(persona);
-    return Results.Ok(saved);
+    var result = await personas.SaveAsync(user.ToScope(), input, ct);
+    return result.Status == PersonaWriteStatus.Ok ? Results.Ok(result.Persona) : PersonaWriteError(result.Status);
 });
 
-app.MapPost("/api/personas/preview-compile", (PersonaCharacter persona, PersonaCompilerService compiler) =>
+app.MapPost("/api/personas/preview-compile", (PersonaInput input, PersonaCompilerService compiler) =>
 {
-    var compiled = compiler.CompilePersona(persona);
-    return Results.Ok(compiled);
+    var persona = new PersonaCharacter { Id = input.Id ?? string.Empty };
+    input.ApplyTo(persona);
+    return Results.Ok(compiler.CompilePersona(persona));
 });
 
-app.MapDelete("/api/personas/{id}", async (string id, PersonaRepository repo) =>
+app.MapDelete("/api/personas/{id}", async (
+    string id, ICurrentUserContext user, PersonaRepository personas, CancellationToken ct) =>
 {
-    var deleted = await repo.DeleteAsync(id);
-    return deleted ? Results.NoContent() : Results.NotFound();
+    var result = await personas.DeleteAsync(user.ToScope(), id, ct);
+    return result.Status == PersonaWriteStatus.Ok ? Results.NoContent() : PersonaWriteError(result.Status);
+});
+
+app.MapDelete("/api/personas/{personaId}/memories/{factId}", async (
+    string personaId,
+    string factId,
+    ICurrentUserContext user,
+    PersonaRepository personas,
+    PersonaMemoryRepository memories,
+    CancellationToken ct) =>
+{
+    var scope = user.ToScope();
+    if (await personas.GetVisibleAsync(scope, personaId, ct) is null)
+    {
+        return PersonaNotFound();
+    }
+
+    return await memories.DeleteAsync(scope, personaId, factId, user.Has(Permissions.MemoriesManage), ct) switch
+    {
+        MemoryDeleteResult.Ok => Results.NoContent(),
+        MemoryDeleteResult.Forbidden => Error(StatusCodes.Status403Forbidden,
+            "You can only delete memories from your own chats.", "memory_not_owned"),
+        _ => Error(StatusCodes.Status404NotFound, "Memory not found.", "memory_not_found")
+    };
 });
 
 // 4. Multi-Persona Arena (Ask Question / Evaluate Options)
 app.MapPost("/api/arena/ask", async (
     ArenaAskRequest request,
-    PersonaRepository repo,
-    LlmOrchestratorService orchestrator) =>
+    ICurrentUserContext user,
+    PersonaRepository personas,
+    ChatRepository chats,
+    LlmOrchestratorService orchestrator,
+    CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(request.Question))
     {
-        return Results.BadRequest(new { error = "Please enter a question." });
+        return Error(StatusCodes.Status400BadRequest, "Please enter a question.", "validation_error");
     }
 
-    if (request.PersonaIds == null || request.PersonaIds.Count == 0)
+    var personaIds = DistinctIds(request.PersonaIds);
+    if (personaIds.Count == 0)
     {
-        return Results.BadRequest(new { error = "Please select at least one persona." });
+        return Error(StatusCodes.Status400BadRequest, "Please select at least one persona.", "validation_error");
     }
 
-    var personas = await repo.GetByIdsAsync(request.PersonaIds);
-    if (personas.Count == 0)
+    var scope = user.ToScope();
+    var selected = await personas.GetVisibleByIdsAsync(scope, personaIds, withMemories: false, ct);
+    if (selected.Count < personaIds.Count)
     {
-        return Results.NotFound(new { error = "Selected personas were not found." });
+        return PersonaNotFound();
     }
 
-    var response = await orchestrator.AskArenaAsync(personas, request);
-    await repo.SaveArenaSessionAsync(response);
+    var response = await orchestrator.AskArenaAsync(selected, request);
+    await chats.SaveArenaSessionAsync(scope, response);
 
     return Results.Ok(response);
 });
 
 // 5. Persona Chat (1-on-1 & Group Chat with Cross-Session Memory & Token Optimization)
-app.MapGet("/api/chat/sessions", async (string? personaId, PersonaRepository repo) =>
+app.MapGet("/api/chat/sessions", async (
+    string? personaId, ICurrentUserContext user, ChatRepository chats, CancellationToken ct) =>
 {
-    var sessions = await repo.GetChatSessionsSummaryAsync(personaId);
+    var sessions = await chats.ListSessionSummariesAsync(user.ToScope(), personaId, ct);
     return Results.Ok(sessions);
 });
 
-app.MapGet("/api/chat/sessions/{id}", async (string id, int? limit, PersonaRepository repo) =>
+app.MapGet("/api/chat/sessions/{id}", async (
+    string id, int? limit, ICurrentUserContext user, ChatRepository chats, CancellationToken ct) =>
 {
-    var session = await repo.GetChatSessionPaginatedAsync(id, limit ?? 10);
-    return session is not null ? Results.Ok(session) : Results.NotFound();
+    var session = await chats.GetSessionPaginatedAsync(user.ToScope(), id, limit ?? 10, ct);
+    return session is not null ? Results.Ok(session) : SessionNotFound();
 });
 
 app.MapGet("/api/chat/sessions/{id}/messages", async (
@@ -196,99 +240,93 @@ app.MapGet("/api/chat/sessions/{id}/messages", async (
     int? limit,
     int? beforeIndex,
     string? beforeMessageId,
-    PersonaRepository repo) =>
+    ICurrentUserContext user,
+    ChatRepository chats,
+    CancellationToken ct) =>
 {
-    var page = await repo.GetChatMessagesPageAsync(id, limit ?? 10, beforeIndex, beforeMessageId);
-    return page is not null ? Results.Ok(page) : Results.NotFound();
+    var page = await chats.GetMessagesPageAsync(user.ToScope(), id, limit ?? 10, beforeIndex, beforeMessageId, ct);
+    return page is not null ? Results.Ok(page) : SessionNotFound();
 });
 
 app.MapPost("/api/chat/sessions", async (
     CreateChatSessionRequest request,
-    PersonaRepository repo,
-    LlmOrchestratorService orchestrator) =>
+    ICurrentUserContext user,
+    PersonaRepository personas,
+    ChatRepository chats,
+    LlmOrchestratorService orchestrator,
+    CancellationToken ct) =>
 {
-    if (request.PersonaIds == null || request.PersonaIds.Count == 0)
+    var personaIds = DistinctIds(request.PersonaIds);
+    if (personaIds.Count == 0)
     {
-        return Results.BadRequest(new { error = "Please select at least one persona to start a chat." });
+        return Error(StatusCodes.Status400BadRequest,
+            "Please select at least one persona to start a chat.", "validation_error");
     }
 
-    var distinctIds = request.PersonaIds.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToList();
-    var personas = await repo.GetByIdsAsync(distinctIds);
-    if (personas.Count == 0)
+    var scope = user.ToScope();
+    var participants = await personas.GetVisibleByIdsAsync(scope, personaIds, withMemories: true, ct);
+    if (participants.Count < personaIds.Count)
     {
-        return Results.NotFound(new { error = "Selected personas were not found." });
+        return PersonaNotFound();
     }
 
-    // Preserve requested persona order
-    var orderedPersonas = distinctIds
-        .Select(id => personas.FirstOrDefault(p => p.Id == id))
-        .Where(p => p != null)
-        .Cast<PersonaCharacter>()
-        .ToList();
-
-    var isGroup = orderedPersonas.Count > 1;
+    var isGroup = participants.Count > 1;
     var defaultTitle = !string.IsNullOrWhiteSpace(request.Title)
         ? request.Title.Trim()
         : isGroup
-            ? $"Group: {string.Join(", ", orderedPersonas.Select(p => p.Name))}"
-            : $"Chat with {orderedPersonas[0].Name}";
+            ? $"Group: {string.Join(", ", participants.Select(p => p.Name))}"
+            : $"Chat with {participants[0].Name}";
 
     var session = new ChatSession
     {
-        Id = Guid.NewGuid().ToString("N"),
         Title = defaultTitle,
-        IsGroupChat = isGroup,
-        ParticipantPersonaIds = orderedPersonas.Select(p => p.Id).ToList(),
-        Participants = orderedPersonas.Select(p => new ChatParticipant
+        Participants = participants.Select(p => new ChatParticipant
         {
             PersonaId = p.Id,
             Name = p.Name,
             AvatarEmoji = p.AvatarEmoji,
             SummaryTagline = p.SummaryTagline
-        }).ToList(),
-        CreatedAtUtc = DateTime.UtcNow,
-        UpdatedAtUtc = DateTime.UtcNow
+        }).ToList()
     };
 
-    orchestrator.UpdateSessionContextMetrics(session, orderedPersonas);
-    var saved = await repo.SaveChatSessionAsync(session);
-    return Results.Ok(PersonaRepository.CreatePaginatedSessionView(saved, 10));
+    orchestrator.UpdateSessionContextMetrics(session, participants);
+    await chats.InsertSessionAsync(scope, session, ct);
+    return Results.Ok(ChatRepository.CreatePaginatedSessionView(session, 10));
 });
 
 app.MapPost("/api/chat/sessions/{id}/messages", async (
     string id,
     SendChatMessageRequest request,
-    PersonaRepository repo,
-    LlmOrchestratorService orchestrator) =>
+    ICurrentUserContext user,
+    PersonaRepository personas,
+    PersonaMemoryRepository memories,
+    ChatRepository chats,
+    LlmOrchestratorService orchestrator,
+    CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(request.Content) && string.IsNullOrWhiteSpace(request.ReplyToMessageId))
     {
-        return Results.BadRequest(new { error = "Provide message content or select a message to reply to." });
+        return Error(StatusCodes.Status400BadRequest,
+            "Provide message content or select a message to reply to.", "validation_error");
     }
 
-    var session = await repo.GetChatSessionByIdAsync(id);
+    var scope = user.ToScope();
+    var session = await chats.GetSessionAsync(scope, id, ct);
     if (session == null)
     {
-        return Results.NotFound(new { error = "Chat session not found." });
+        return SessionNotFound();
     }
 
-    var participantIds = session.Participants.Select(p => p.PersonaId).ToList();
-    var personas = await repo.GetByIdsAsync(participantIds);
-    var orderedPersonas = participantIds
-        .Select(pid => personas.FirstOrDefault(p => p.Id == pid))
-        .Where(p => p != null)
-        .Cast<PersonaCharacter>()
-        .ToList();
-
-    if (orderedPersonas.Count == 0)
+    var participants = await GetAvailableParticipantsAsync(personas, scope, session, ct);
+    if (participants == null)
     {
-        return Results.BadRequest(new { error = "Participating personas no longer exist." });
+        return PersonaUnavailable();
     }
 
-    // Fetch each participating persona's recent other sessions (indexed by ix_chatSessions_participant_updatedAtUtc_desc)
-    var recentSessionsTasks = orderedPersonas.Select(async p =>
+    // The caller's own recent sessions with each participating persona
+    var recentSessionsTasks = participants.Select(async p =>
     {
-        var otherSessions = await repo.GetRecentOtherChatSessionsAsync(p.Id, session.Id, maxSessions: 3);
+        var otherSessions = await chats.GetRecentOtherSessionsAsync(scope, p.Id, session.Id, maxSessions: 3, ct);
         return (PersonaId: p.Id, Sessions: otherSessions);
     });
     var recentSessionsResults = await Task.WhenAll(recentSessionsTasks);
@@ -296,69 +334,110 @@ app.MapPost("/api/chat/sessions/{id}/messages", async (
 
     var turnResponse = await orchestrator.ProcessChatTurnAsync(
         session,
-        orderedPersonas,
+        participants,
         request,
         async (personaId, newFact) =>
         {
-            var savedFact = await repo.AddPersonaMemoryFactAsync(personaId, newFact);
+            var savedFact = await memories.AddAsync(scope, personaId, newFact);
             // Also refresh in-memory speaker object so subsequent turns or metrics reflect it
-            var targetPersona = orderedPersonas.FirstOrDefault(p => p.Id == personaId);
-            if (targetPersona != null && savedFact != null)
+            var targetPersona = participants.FirstOrDefault(p => p.Id == personaId);
+            if (targetPersona != null && savedFact != null &&
+                targetPersona.MemoryFacts.All(f => f.Id != savedFact.Id))
             {
-                targetPersona.MemoryFacts ??= new List<PersonaMemoryFact>();
-                if (targetPersona.MemoryFacts.All(f => f.Id != savedFact.Id))
-                {
-                    targetPersona.MemoryFacts.Add(savedFact);
-                }
+                targetPersona.MemoryFacts.Add(savedFact);
             }
             return savedFact;
         },
         recentOtherSessionsByPersona);
 
-    await repo.SaveChatSessionAsync(turnResponse.Session);
-    turnResponse.Session = PersonaRepository.CreatePaginatedSessionView(turnResponse.Session, 10);
+    var saved = await chats.SaveSessionAsync(scope, turnResponse.Session);
+    if (saved != ChatSaveResult.Saved)
+    {
+        return SessionSaveError(saved);
+    }
+
+    turnResponse.Session = ChatRepository.CreatePaginatedSessionView(turnResponse.Session, 10);
     return Results.Ok(turnResponse);
 });
 
 app.MapPost("/api/chat/sessions/{id}/compact", async (
     string id,
     CompactChatSessionRequest? request,
-    PersonaRepository repo,
-    LlmOrchestratorService orchestrator) =>
+    ICurrentUserContext user,
+    PersonaRepository personas,
+    ChatRepository chats,
+    LlmOrchestratorService orchestrator,
+    CancellationToken ct) =>
 {
-    var session = await repo.GetChatSessionByIdAsync(id);
+    var scope = user.ToScope();
+    var session = await chats.GetSessionAsync(scope, id, ct);
     if (session == null)
     {
-        return Results.NotFound(new { error = "Chat session not found." });
+        return SessionNotFound();
     }
 
-    var participantIds = session.Participants.Select(p => p.PersonaId).ToList();
-    var personas = await repo.GetByIdsAsync(participantIds);
+    var participants = await GetAvailableParticipantsAsync(personas, scope, session, ct);
+    if (participants == null)
+    {
+        return PersonaUnavailable();
+    }
 
     await orchestrator.CompactChatSessionAsync(
         session,
-        personas,
+        participants,
         request?.Provider,
         request?.Model,
         request?.ApiKeyOverride);
 
-    var saved = await repo.SaveChatSessionAsync(session);
-    return Results.Ok(PersonaRepository.CreatePaginatedSessionView(saved, 10));
+    var saved = await chats.SaveSessionAsync(scope, session);
+    return saved == ChatSaveResult.Saved
+        ? Results.Ok(ChatRepository.CreatePaginatedSessionView(session, 10))
+        : SessionSaveError(saved);
 });
 
-app.MapDelete("/api/chat/sessions/{id}", async (string id, PersonaRepository repo) =>
+app.MapDelete("/api/chat/sessions/{id}", async (
+    string id, ICurrentUserContext user, ChatRepository chats, CancellationToken ct) =>
 {
-    var deleted = await repo.DeleteChatSessionAsync(id);
-    return deleted ? Results.NoContent() : Results.NotFound();
-});
-
-app.MapDelete("/api/personas/{personaId}/memories/{factId}", async (
-    string personaId,
-    string factId,
-    PersonaRepository repo) =>
-{
-    var deleted = await repo.DeletePersonaMemoryFactAsync(personaId, factId);
-    return deleted ? Results.NoContent() : Results.NotFound();
+    var deleted = await chats.DeleteSessionAsync(user.ToScope(), id, ct);
+    return deleted ? Results.NoContent() : SessionNotFound();
 });
 
 app.Run();
+
+static List<string> DistinctIds(List<string>? ids) =>
+    (ids ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToList();
+
+// The session's personas in order, or null if the caller can no longer see all of them (deleted, package closed)
+static async Task<List<PersonaCharacter>?> GetAvailableParticipantsAsync(
+    PersonaRepository personas, TenantScope scope, ChatSession session, CancellationToken ct)
+{
+    var ids = session.Participants.Select(p => p.PersonaId).Distinct().ToList();
+    var participants = await personas.GetVisibleByIdsAsync(scope, ids, withMemories: true, ct);
+    return participants.Count > 0 && participants.Count == ids.Count ? participants : null;
+}
+
+static IResult Error(int statusCode, string message, string code) =>
+    Results.Json(new ApiError(message, code), statusCode: statusCode);
+
+// The same answer whether the id does not exist or belongs to somebody else
+static IResult PersonaNotFound() => Error(StatusCodes.Status404NotFound, "Persona not found.", "persona_not_found");
+
+static IResult SessionNotFound() =>
+    Error(StatusCodes.Status404NotFound, "Chat session not found.", "session_not_found");
+
+static IResult PersonaUnavailable() => Error(StatusCodes.Status409Conflict,
+    "A persona in this chat is no longer available.", "persona_unavailable");
+
+static IResult PersonaWriteError(PersonaWriteStatus status) => status switch
+{
+    PersonaWriteStatus.ReadOnly => Error(StatusCodes.Status403Forbidden,
+        "You cannot change this persona.", "persona_read_only"),
+    PersonaWriteStatus.LimitReached => Error(StatusCodes.Status409Conflict,
+        "The tenant has reached its limit of custom personas.", "persona_limit_reached"),
+    _ => PersonaNotFound()
+};
+
+static IResult SessionSaveError(ChatSaveResult result) => result == ChatSaveResult.Conflict
+    ? Error(StatusCodes.Status409Conflict,
+        "The chat was changed by another request. Reload it and try again.", "session_conflict")
+    : SessionNotFound();

@@ -1,0 +1,10 @@
+[
+  {
+    "key": "starter-pack",
+    "displayName": "Starter Pack",
+    "description": "A small set of ready-made personas with contrasting ages, backgrounds and personalities.",
+    "category": "General",
+    "isPublished": true,
+    "isDefaultIncluded": true
+  }
+]

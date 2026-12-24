@@ -1,293 +1,329 @@
 using MongoDB.Bson;
 using MongoDB.Driver;
+using Personalities.Api.Auth;
 using Personalities.Api.Configuration;
 using Personalities.Api.Models;
+using Personalities.Api.Repositories;
+using Personalities.Api.Services;
 using Personalities.Api.Tests.Infrastructure;
 using Xunit.Abstractions;
-using static Personalities.Api.Tests.Infrastructure.MongoExplain;
 
 namespace Personalities.Api.Tests;
 
 /// <summary>
-/// Read-only guardrail for the "MongoDB Index-First" rule in AGENTS.md.
-/// Runs <c>explain</c> (queryPlanner verbosity, nothing is executed or written) against a PersonalitiesTest_ database
-/// for every query shape issued by PersonaRepository, and asserts the winning plan walks the expected index
-/// instead of doing a COLLSCAN or an in-memory SORT.
-/// Filters and sorts are rendered from the same typed builders the repository uses, so field names cannot drift.
-/// When a repository query changes or a new one is added, mirror its shape here.
+/// Guardrail for the "MongoDB Index-First" rule in AGENTS.md and for tenant isolation. Calls the repositories,
+/// records the commands they send, and runs <c>explain</c> on exactly those commands: each must walk the expected
+/// index without a COLLSCAN or an in-memory SORT, and must filter by tenant. Add new repository methods to Calls.
 /// </summary>
 [Trait("Category", "MongoIndexes")]
 [Collection(ApiFixture.Name)]
-public class MongoIndexUsageTests : IAsyncLifetime
+public class MongoIndexUsageTests : IClassFixture<MongoIndexUsageTests.SampleData>
 {
-    private const string PersonasUpdatedIndex = "ix_personas_updatedAtUtc_desc";
-    private const string PersonasLabelsUpdatedIndex = "ix_personas_labels_updatedAtUtc_desc";
-    private const string ChatUpdatedIndex = "ix_chatSessions_updatedAtUtc_desc";
-    private const string ChatParticipantUpdatedIndex = "ix_chatSessions_participant_updatedAtUtc_desc";
+    private const string PersonasTenantIndex = "ix_personas_tenantId_updatedAtUtc_desc";
+    private const string PersonasTenantLabelsIndex = "ix_personas_tenantId_labels_updatedAtUtc_desc";
+    private const string PersonasScopeIndex = "ix_personas_scope_updatedAtUtc_desc";
+    private const string PersonasScopeLabelsIndex = "ix_personas_scope_labels_updatedAtUtc_desc";
+    private const string MemoriesIndex = "ix_personaMemories_tenantId_personaId_createdAtUtc_desc";
+    private const string ChatOwnerIndex = "ix_chatSessions_tenantId_ownerUserId_updatedAtUtc_desc";
+    private const string ChatOwnerParticipantIndex =
+        "ix_chatSessions_tenantId_ownerUserId_participantPersonaIds_updatedAtUtc_desc";
+    private const string ChatTenantIndex = "ix_chatSessions_tenantId_updatedAtUtc_desc";
+    private const string ArenaTenantIndex = "ix_arenaSessions_tenantId_createdAtUtc_desc";
+    private const string ArenaOwnerIndex = "ix_arenaSessions_tenantId_ownerUserId_createdAtUtc_desc";
     private const string IdIndex = "_id_";
+
+    private const string Tenant = "explain-tenant-1";
+    private const string Owner = "explain-owner-1";
+    private const string Persona = "explain-persona-1";
+    private const string Label = "explain-label-1";
+
+    private static readonly TenantScope InTenant = new(Tenant, Owner, IsPlatformView: false, CanWritePersonas: true);
+    private static readonly TenantScope Platform = new(SystemTenant.Id, Owner, IsPlatformView: true, CanWritePersonas: true);
 
     private readonly ITestOutputHelper _output;
     private readonly IMongoDatabase _db;
     private readonly MongoDbSettings _settings;
-    private readonly ApiFixture _api;
+    private readonly CommandRecorder _recorder;
+    private readonly PersonaRepository _personas;
+    private readonly PersonaMemoryRepository _memories;
+    private readonly ChatRepository _chats;
+    private readonly PersonaDataInitializer _initializer;
 
-    public MongoIndexUsageTests(ApiFixture api, ITestOutputHelper output)
+    public MongoIndexUsageTests(ApiFixture api, SampleData sample, ITestOutputHelper output)
     {
         _output = output;
-        _api = api;
         _settings = api.Database.Settings;
         _db = api.Database.Db;
+        _recorder = sample.Recorder;
+        _memories = _recorder.Memories;
+        _chats = _recorder.Chats;
+        _personas = _recorder.Personas;
+        _initializer = api.Factory.Get<IEnumerable<IMongoInitializer>>().OfType<PersonaDataInitializer>().Single();
     }
 
-    /// <summary>PersonaRepository creates its indexes on first use.</summary>
-    public async Task InitializeAsync()
+    /// <summary>
+    /// Several tenants, owners and personas: on an empty collection different plans tie and the choice is arbitrary.
+    /// </summary>
+    public sealed class SampleData(ApiFixture api) : IAsyncLifetime
     {
-        var god = await _api.LoginGodAsync();
-        ApiAssert.Ok(await _api.Client.GetAsync("/api/personas", god.AccessToken));
-    }
+        public CommandRecorder Recorder { get; } = new(api.Database, api.Factory.Get<PersonaCompilerService>());
 
-    public Task DisposeAsync() => Task.CompletedTask;
+        public async Task InitializeAsync()
+        {
+            string[] packages = [Label, "explain-label-2"];
+            await api.Database.Packages.InsertManyAsync(packages.Select(key => new PersonaPackage { Id = key, IsPublished = true }));
+            await api.Database.Tenants.InsertOneAsync(new Tenant
+            {
+                Id = Tenant, Slug = Tenant, AllowedPackageKeys = [.. packages], EnabledPackageKeys = [.. packages],
+                MaxCustomPersonas = 1000
+            });
+
+            var personas = new List<PersonaCharacter>();
+            var memories = new List<PersonaMemory>();
+            var chats = new List<ChatSession>();
+            var arena = new List<ArenaAskResponse>();
+            for (var i = 0; i < 180; i++)
+            {
+                var tenant = $"explain-tenant-{i % 3}";
+                var owner = $"explain-owner-{i / 3 % 3}";
+                var persona = $"explain-persona-{i / 9 % 4}";
+                var labels = new List<string> { $"explain-label-{i / 9 % 5}", "explain-label-all" };
+                var time = DateTime.UtcNow.AddMinutes(-i);
+                personas.Add(new PersonaCharacter
+                {
+                    Id = $"explain-own-{i}", Name = "Explain", Scope = PersonaScope.Tenant, TenantId = tenant, Labels = labels, UpdatedAtUtc = time
+                });
+                if (i % 3 == 0)
+                {
+                    personas.Add(new PersonaCharacter
+                    {
+                        Name = "Explain", Scope = PersonaScope.Global, Labels = labels, UpdatedAtUtc = time
+                    });
+                }
+
+                memories.Add(new PersonaMemory
+                {
+                    Id = $"explain-{i}", TenantId = tenant, OwnerUserId = owner, PersonaId = persona, CreatedAtUtc = time
+                });
+                chats.Add(new ChatSession
+                {
+                    Id = $"explain-chat-{i}", TenantId = tenant, OwnerUserId = owner, ParticipantPersonaIds = [persona], UpdatedAtUtc = time
+                });
+                arena.Add(new ArenaAskResponse { TenantId = tenant, OwnerUserId = owner, CreatedAtUtc = time });
+            }
+
+            var (db, settings) = (api.Database.Db, api.Database.Settings);
+            await db.GetCollection<PersonaCharacter>(settings.PersonasCollectionName).InsertManyAsync(personas);
+            await db.GetCollection<PersonaMemory>(settings.PersonaMemoriesCollectionName).InsertManyAsync(memories);
+            await db.GetCollection<ChatSession>(settings.ChatSessionsCollectionName).InsertManyAsync(chats);
+            await db.GetCollection<ArenaAskResponse>(settings.ArenaHistoryCollectionName).InsertManyAsync(arena);
+        }
+
+        /// <summary>Other tests share the database; the global personas would show up in their lists.</summary>
+        public Task DisposeAsync() => api.Database.Db
+            .GetCollection<PersonaCharacter>(api.Database.Settings.PersonasCollectionName)
+            .DeleteManyAsync(x => x.Name.StartsWith("Explain"));
+    }
 
     // ================= INDEX DEFINITIONS =================
 
     [Fact]
-    public async Task Indexes_DeclaredInEnsureIndexesAsync_ExistInDatabase()
+    public async Task Indexes_AreExactlyTheDeclaredOnes()
     {
-        var personaIndexes = await ListIndexNamesAsync(_settings.PersonasCollectionName);
-        var chatIndexes = await ListIndexNamesAsync(_settings.ChatSessionsCollectionName);
+        async Task AssertIndexes(string collection, params string[] expected) =>
+            Assert.Equal(expected.Append(IdIndex).Order(), (await ListIndexNamesAsync(collection)).Order());
 
-        _output.WriteLine($"Personas indexes: {string.Join(", ", personaIndexes)}");
-        _output.WriteLine($"ChatSessions indexes: {string.Join(", ", chatIndexes)}");
-
-        const string hint = "Start the backend once so PersonaRepository.EnsureIndexesAsync creates it.";
-        Assert.True(personaIndexes.Contains(PersonasUpdatedIndex), $"Missing {PersonasUpdatedIndex}. {hint}");
-        Assert.True(personaIndexes.Contains(PersonasLabelsUpdatedIndex), $"Missing {PersonasLabelsUpdatedIndex}. {hint}");
-        Assert.True(chatIndexes.Contains(ChatUpdatedIndex), $"Missing {ChatUpdatedIndex}. {hint}");
-        Assert.True(chatIndexes.Contains(ChatParticipantUpdatedIndex), $"Missing {ChatParticipantUpdatedIndex}. {hint}");
+        // Exact, because a leftover single-tenant index could be chosen and scan entries of all tenants
+        await AssertIndexes(_settings.PersonasCollectionName,
+            PersonasTenantIndex, PersonasTenantLabelsIndex, PersonasScopeIndex, PersonasScopeLabelsIndex);
+        await AssertIndexes(_settings.PersonaMemoriesCollectionName, MemoriesIndex);
+        await AssertIndexes(_settings.ChatSessionsCollectionName,
+            ChatOwnerIndex, ChatOwnerParticipantIndex, ChatTenantIndex);
+        await AssertIndexes(_settings.ArenaHistoryCollectionName, ArenaTenantIndex, ArenaOwnerIndex);
     }
 
-    // ================= PERSONAS =================
+    // ================= QUERIES =================
 
-    [Fact]
-    public async Task Personas_ListSortedByUpdatedAt_UsesUpdatedAtIndex()
+    /// <summary>What the repositories are asked to do, and the indexes each collection may use for it.</summary>
+    private Dictionary<string, (Func<Task> Call, string[] Indexes)> Calls => new()
     {
-        // GetAllAsync, GetPersonaDemographicRowsAsync
-        var plan = await ExplainFindAsync(
-            _settings.PersonasCollectionName,
-            Render(FilterDefinition<PersonaCharacter>.Empty),
-            sort: Render(Builders<PersonaCharacter>.Sort.Descending(x => x.UpdatedAtUtc)));
+        ["personas: list"] = (() => _personas.ListVisibleAsync(InTenant),
+            [PersonasTenantIndex, PersonasScopeLabelsIndex, MemoriesIndex]),
+        ["personas: list by label"] = (() => _personas.ListVisibleAsync(InTenant, Label),
+            [PersonasTenantLabelsIndex, PersonasScopeLabelsIndex, MemoriesIndex]),
+        ["personas: platform list"] = (() => _personas.ListVisibleAsync(Platform),
+            [PersonasTenantIndex, PersonasScopeIndex, MemoriesIndex]),
+        ["personas: platform list by label"] = (() => _personas.ListVisibleAsync(Platform, Label),
+            [PersonasTenantLabelsIndex, PersonasScopeLabelsIndex, MemoriesIndex]),
+        ["personas: demographics"] = (() => _personas.GetDemographicRowsAsync(InTenant, default),
+            [PersonasTenantIndex, PersonasScopeLabelsIndex]),
+        ["personas: platform demographics"] = (() => _personas.GetDemographicRowsAsync(Platform, default),
+            [PersonasTenantIndex, PersonasScopeIndex]),
+        ["personas: count"] = (() => _personas.CountVisibleAsync(InTenant, default),
+            [PersonasTenantIndex, PersonasTenantLabelsIndex, PersonasScopeLabelsIndex]),
+        ["personas: platform count"] = (() => _personas.CountVisibleAsync(Platform, default),
+            [PersonasTenantIndex, PersonasTenantLabelsIndex, PersonasScopeIndex, PersonasScopeLabelsIndex]),
+        ["personas: by ids"] = (() => _personas.GetVisibleByIdsAsync(InTenant, ["explain-own-1", "explain-own-4"], false, default),
+            []),
+        ["personas: create within the limit"] = (
+            () => _personas.SaveAsync(InTenant, new PersonaInput { Name = "Explain" }, default),
+            [PersonasTenantIndex, PersonasTenantLabelsIndex, MemoriesIndex]),
+        ["personas: update"] = (
+            () => _personas.SaveAsync(InTenant, new PersonaInput { Id = "explain-own-1", Name = "Explain" }, default),
+            [PersonasTenantIndex, MemoriesIndex]),
+        ["personas: delete"] = (() => _personas.DeleteAsync(InTenant, "explain-own-4", default),
+            [PersonasTenantIndex, MemoriesIndex]),
+        ["memories: learn, repeat and trim"] = (async () =>
+            {
+                for (var i = 0; i < 21; i++)
+                {
+                    await _memories.AddAsync(InTenant, "explain-persona-new", new PersonaMemoryFact { Fact = $"Fact {i}" });
+                }
 
-        AssertIndexedWithoutSort(plan, PersonasUpdatedIndex);
-    }
+                await _memories.AddAsync(InTenant, "explain-persona-new",
+                    new PersonaMemoryFact { Fact = "Fact 20", IsConfidential = true });
+            },
+            [MemoriesIndex]),
+        ["memories: delete"] = (() => _memories.DeleteAsync(InTenant, Persona, "explain-none", false, default), [MemoriesIndex]),
+        ["memories: delete for a persona"] = (
+            () => _memories.DeleteForPersonaAsync([Tenant, "explain-tenant-2"], "explain-persona-3", default), [MemoriesIndex]),
+        ["chats: list"] = (() => _chats.ListSessionSummariesAsync(InTenant, null, default), [ChatOwnerIndex]),
+        ["chats: list by persona"] = (() => _chats.ListSessionSummariesAsync(InTenant, Persona, default), [ChatOwnerParticipantIndex]),
+        ["chats: recent others"] = (() => _chats.GetRecentOtherSessionsAsync(InTenant, Persona, "none", 3, default),
+            [ChatOwnerParticipantIndex]),
+        ["chats: load, page, save and delete"] = (async () =>
+            {
+                var session = await _chats.GetSessionAsync(InTenant, "explain-chat-4", default);
+                await _chats.GetSessionPaginatedAsync(InTenant, session!.Id, 10, default);
+                await _chats.GetMessagesPageAsync(InTenant, session.Id, 10, 5, "some-message", default);
+                Assert.Equal(ChatSaveResult.Saved, await _chats.SaveSessionAsync(InTenant, session));
+                session.Revision = 77;
+                Assert.Equal(ChatSaveResult.Conflict, await _chats.SaveSessionAsync(InTenant, session));
+                Assert.True(await _chats.DeleteSessionAsync(InTenant, session.Id, default));
+            },
+            // For _id plus tenant and owner the planner may prefer an owner index, which is just as bounded
+            [ChatOwnerIndex, ChatOwnerParticipantIndex, ChatTenantIndex]),
+        ["chats: token rows"] = (() => _chats.GetTokenRowsAsync(Tenant, default), [ChatTenantIndex]),
+        ["arena: count"] = (() => _chats.CountArenaSessionsAsync(Tenant, default), [ArenaTenantIndex, ArenaOwnerIndex])
+    };
 
-    [Fact]
-    public async Task Personas_ByLabelSortedByUpdatedAt_UsesCompoundIndex()
+    public static TheoryData<string> CallNames =>
+    [
+        "personas: list", "personas: list by label", "personas: platform list", "personas: platform list by label",
+        "personas: demographics", "personas: platform demographics", "personas: count", "personas: platform count",
+        "personas: by ids", "personas: create within the limit", "personas: update", "personas: delete",
+        "memories: learn, repeat and trim", "memories: delete", "memories: delete for a persona",
+        "chats: list", "chats: list by persona", "chats: recent others", "chats: load, page, save and delete",
+        "chats: token rows", "arena: count"
+    ];
+
+    [Theory]
+    [MemberData(nameof(CallNames))]
+    public async Task RepositoryCall_UsesItsIndexes_AndFiltersByTenant(string name)
     {
-        // GetAllAsync(label)
-        var plan = await ExplainFindAsync(
-            _settings.PersonasCollectionName,
-            Render(Builders<PersonaCharacter>.Filter.AnyEq(x => x.Labels, "explain-probe-label")),
-            sort: Render(Builders<PersonaCharacter>.Sort.Descending(x => x.UpdatedAtUtc)));
+        var (call, indexes) = Calls[name];
+        var commands = await RecordQueriesAsync(call);
 
-        AssertIndexedWithoutSort(plan, PersonasLabelsUpdatedIndex);
-    }
-
-    [Fact]
-    public async Task Personas_EmptinessCheck_UsesUpdatedAtIndex()
-    {
-        // EnsureStorageReadyAsync seed check: sort + limit 1 + _id projection
-        var plan = await ExplainFindAsync(
-            _settings.PersonasCollectionName,
-            Render(FilterDefinition<PersonaCharacter>.Empty),
-            sort: Render(Builders<PersonaCharacter>.Sort.Descending(x => x.UpdatedAtUtc)),
-            limit: 1,
-            projection: new BsonDocument("_id", 1));
-
-        AssertIndexedWithoutSort(plan, PersonasUpdatedIndex);
-    }
-
-    [Fact]
-    public async Task Personas_GetById_UsesIdIndex()
-    {
-        // GetByIdAsync, UpsertAsync, SavePersonaDirectAsync, DeleteAsync
-        var plan = await ExplainFindAsync(
-            _settings.PersonasCollectionName,
-            Render(Builders<PersonaCharacter>.Filter.Eq(x => x.Id, "explain-probe-id")));
-
-        AssertIdLookup(plan);
-    }
-
-    [Fact]
-    public async Task Personas_GetByIds_UsesIdIndex()
-    {
-        // GetByIdsAsync
-        var plan = await ExplainFindAsync(
-            _settings.PersonasCollectionName,
-            Render(Builders<PersonaCharacter>.Filter.In(x => x.Id, new[] { "explain-probe-a", "explain-probe-b" })));
-
-        AssertIdLookup(plan);
-    }
-
-    // ================= CHAT SESSIONS =================
-
-    [Fact]
-    public async Task ChatSessions_ListSortedByUpdatedAt_UsesUpdatedAtIndex()
-    {
-        // GetChatSessionsAsync() without personaId
-        var plan = await ExplainFindAsync(
-            _settings.ChatSessionsCollectionName,
-            Render(FilterDefinition<ChatSession>.Empty),
-            sort: Render(Builders<ChatSession>.Sort.Descending(x => x.UpdatedAtUtc)));
-
-        AssertIndexedWithoutSort(plan, ChatUpdatedIndex);
-    }
-
-    [Fact]
-    public async Task ChatSessions_ByParticipantSortedByUpdatedAt_UsesCompoundIndex()
-    {
-        // GetChatSessionsAsync(personaId), GetRecentOtherChatSessionsAsync (with limit)
-        var plan = await ExplainFindAsync(
-            _settings.ChatSessionsCollectionName,
-            Render(Builders<ChatSession>.Filter.AnyEq(x => x.ParticipantPersonaIds, "explain-probe-persona")),
-            sort: Render(Builders<ChatSession>.Sort.Descending(x => x.UpdatedAtUtc)),
-            limit: 7);
-
-        AssertIndexedWithoutSort(plan, ChatParticipantUpdatedIndex);
-    }
-
-    [Fact]
-    public async Task ChatSessions_SummaryAggregate_UsesUpdatedAtIndex()
-    {
-        // GetChatSessionsSummaryAsync() without personaId, GetChatSessionTokenRowsAsync
-        var plan = await ExplainAggregateAsync(_settings.ChatSessionsCollectionName, new[]
+        Assert.NotEmpty(commands);
+        foreach (var (collection, filter, plan) in commands)
         {
-            new BsonDocument("$match", Render(FilterDefinition<ChatSession>.Empty)),
-            new BsonDocument("$sort", Render(Builders<ChatSession>.Sort.Descending(x => x.UpdatedAtUtc))),
-            new BsonDocument("$project", new BsonDocument("Messages", 0))
-        });
+            AssertIndexed(plan, indexes);
+            AssertFiltersByTenant(collection, filter, ownerRequired: name != "chats: token rows");
+        }
+    }
 
-        AssertIndexedWithoutSort(plan, ChatUpdatedIndex);
+    /// <summary>The seed check, the marker lookups and the search for documents that are not migrated yet.</summary>
+    [Fact]
+    public async Task Startup_ScansNoTenantCollection()
+    {
+        await _db.GetCollection<BsonDocument>(_settings.MigrationsCollectionName).DeleteManyAsync(new BsonDocument());
+
+        var commands = await RecordQueriesAsync(() => _initializer.InitializeAsync(_recorder.Db, default));
+
+        Assert.Contains(commands, c => c.Collection == _settings.PersonasCollectionName && c.Filter.Contains("Scope"));
+        Assert.All(commands.Where(c => c.Collection != _settings.UsersCollectionName), c => AssertIndexed(c.Plan,
+        [
+            PersonasScopeIndex, PersonasScopeLabelsIndex, ChatOwnerIndex, ChatOwnerParticipantIndex, ChatTenantIndex,
+            ArenaTenantIndex, ArenaOwnerIndex
+        ]));
     }
 
     [Fact]
-    public async Task ChatSessions_SummaryAggregateByParticipant_UsesCompoundIndex()
+    public async Task UnindexedQuery_IsReportedAsCollectionScan()
     {
-        // GetChatSessionsSummaryAsync(personaId)
-        var plan = await ExplainAggregateAsync(_settings.ChatSessionsCollectionName, new[]
-        {
-            new BsonDocument("$match", Render(Builders<ChatSession>.Filter.AnyEq(x => x.ParticipantPersonaIds, "explain-probe-persona"))),
-            new BsonDocument("$sort", Render(Builders<ChatSession>.Sort.Descending(x => x.UpdatedAtUtc))),
-            new BsonDocument("$project", new BsonDocument("Messages", 0))
-        });
+        // Guards the recorder and the plan walker against silently passing
+        var command = Assert.Single(await RecordQueriesAsync(() => _recorder.Db
+            .GetCollection<PersonaCharacter>(_settings.PersonasCollectionName).Find(x => x.Name == "Explain").ToListAsync()));
 
-        AssertIndexedWithoutSort(plan, ChatParticipantUpdatedIndex);
-    }
-
-    [Fact]
-    public async Task ChatSessions_GetById_UsesIdIndex()
-    {
-        // GetChatSessionByIdAsync, SaveChatSessionAsync, DeleteChatSessionAsync
-        var plan = await ExplainFindAsync(
-            _settings.ChatSessionsCollectionName,
-            Render(Builders<ChatSession>.Filter.Eq(x => x.Id, "explain-probe-id")));
-
-        AssertIdLookup(plan);
-    }
-
-    [Fact]
-    public async Task ChatSessions_PaginatedAggregateById_UsesIdIndex()
-    {
-        // GetChatSessionPaginatedAsync, GetChatMessagesPageAsync
-        var plan = await ExplainAggregateAsync(_settings.ChatSessionsCollectionName, new[]
-        {
-            new BsonDocument("$match", Render(Builders<ChatSession>.Filter.Eq(x => x.Id, "explain-probe-id"))),
-            new BsonDocument("$addFields", new BsonDocument("Messages",
-                new BsonDocument("$slice", new BsonArray { new BsonDocument("$ifNull", new BsonArray { "$Messages", new BsonArray() }), -10 })))
-        });
-
-        AssertIdLookup(plan);
-    }
-
-    // ================= SCHEMA MIGRATIONS =================
-
-    [Fact]
-    public async Task MemoryFactsBackfill_IsCollectionScan_SoItMustRunOnlyOnce()
-    {
-        // Documents why PersonaRepository wraps this query in RunOnceAsync, and proves this test class
-        // detects a COLLSCAN (guards the plan walker against silently passing).
-        var plan = await ExplainFindAsync(
-            _settings.ChatSessionsCollectionName,
-            Render(Builders<ChatSession>.Filter.Exists(x => x.MemoryFacts, false)));
-
-        Assert.Contains("COLLSCAN", plan.Stages);
-    }
-
-    [Fact]
-    public async Task SchemaMigrations_MarkerLookup_UsesIdIndex()
-    {
-        // PersonaRepository.RunOnceAsync marker check
-        var plan = await ExplainFindAsync(
-            _settings.MigrationsCollectionName,
-            new BsonDocument("_id", "explain-probe-migration"),
-            limit: 1);
-
-        AssertIdLookup(plan);
+        Assert.Contains("COLLSCAN", command.Plan.Stages);
     }
 
     // ================= HELPERS =================
 
-    private async Task<HashSet<string>> ListIndexNamesAsync(string collection)
-    {
-        var indexes = await (await _db.GetCollection<BsonDocument>(collection).Indexes.ListAsync()).ToListAsync();
-        return indexes.Select(i => i["name"].AsString).ToHashSet();
-    }
+    private async Task<IEnumerable<string>> ListIndexNamesAsync(string collection) =>
+        (await _db.GetCollection<BsonDocument>(collection).Indexes.List().ToListAsync()).Select(i => i["name"].AsString);
 
-    private Task<QueryPlan> ExplainFindAsync(
-        string collection,
-        BsonDocument filter,
-        BsonDocument? sort = null,
-        int? limit = null,
-        BsonDocument? projection = null)
+    /// <summary>Collection, filter and plan of every query, update and delete the action sends.</summary>
+    private async Task<List<(string Collection, BsonDocument Filter, QueryPlan Plan)>> RecordQueriesAsync(Func<Task> action)
     {
-        var find = new BsonDocument { { "find", collection }, { "filter", filter } };
-        if (sort != null) find.Add("sort", sort);
-        if (limit.HasValue) find.Add("limit", limit.Value);
-        if (projection != null) find.Add("projection", projection);
-
-        return ExplainAsync(find, $"find {collection} {filter.ToJson()} sort {sort?.ToJson() ?? "-"}");
-    }
-
-    private Task<QueryPlan> ExplainAggregateAsync(string collection, IEnumerable<BsonDocument> pipeline)
-    {
-        var stages = new BsonArray(pipeline);
-        var aggregate = new BsonDocument
+        var queries = new List<(string, BsonDocument, QueryPlan)>();
+        foreach (var command in await _recorder.RecordAsync(action))
         {
-            { "aggregate", collection },
-            { "pipeline", stages },
-            { "cursor", new BsonDocument() }
-        };
+            var (name, collection) = (command.GetElement(0).Name, command[0].AsString);
+            if (name == "insert")
+            {
+                continue;
+            }
 
-        return ExplainAsync(aggregate, $"aggregate {collection} {stages.ToJson()}");
+            foreach (var field in new[] { "lsid", "txnNumber", "$db", "$clusterTime", "$readPreference" })
+            {
+                command.Remove(field);
+            }
+
+            var filter = name switch
+            {
+                "aggregate" => command["pipeline"][0]["$match"],
+                "update" => Assert.Single(command["updates"].AsBsonArray)["q"],
+                "delete" => Assert.Single(command["deletes"].AsBsonArray)["q"],
+                "distinct" => command["query"],
+                _ => command.GetValue("filter", new BsonDocument())
+            };
+            var plan = await MongoExplain.RunAsync(_db, command);
+            _output.WriteLine($"{name} {collection} {filter}");
+            _output.WriteLine($"  {string.Join(" > ", plan.Stages)} [{string.Join(", ", plan.IndexNames)}]");
+            queries.Add((collection, filter.AsBsonDocument, plan));
+        }
+
+        return queries;
     }
 
-    private async Task<QueryPlan> ExplainAsync(BsonDocument command, string description)
+    private static void AssertIndexed(QueryPlan plan, string[] indexes)
     {
-        var plan = await MongoExplain.RunAsync(_db, command);
-
-        _output.WriteLine(description);
-        _output.WriteLine($"  stages: {string.Join(" > ", plan.Stages)}");
-        _output.WriteLine($"  indexes: {(plan.IndexNames.Count == 0 ? "-" : string.Join(", ", plan.IndexNames))}");
-        return plan;
-    }
-
-    private static void AssertIdLookup(QueryPlan plan)
-    {
-        Assert.True(plan.Stages.Count > 0, "Explain output contained no winning plan stages.");
+        Assert.NotEmpty(plan.Stages);
         Assert.DoesNotContain("COLLSCAN", plan.Stages);
+        Assert.DoesNotContain("SORT", plan.Stages); // the index does not provide the order
 
-        // EOF: collection does not exist yet. IDHACK / EXPRESS_IXSCAN: dedicated _id fast paths (no indexName field).
-        var usesIdFastPath = plan.Stages.Any(s => s is "EOF" or "IDHACK" or "EXPRESS_IXSCAN");
-        Assert.True(usesIdFastPath || plan.IndexNames.Contains(IdIndex),
-            $"Expected an _id lookup, got stages [{string.Join(", ", plan.Stages)}] indexes [{string.Join(", ", plan.IndexNames)}].");
+        // The _id fast paths and a collection that does not exist yet (EOF) name no index
+        Assert.True(plan.IndexNames.Count > 0 || plan.Stages.Any(s => s is "EOF" or "IDHACK" || s.StartsWith("EXPRESS")));
+        Assert.All(plan.IndexNames, name => Assert.Contains(name, indexes.Append(IdIndex)));
+    }
+
+    private void AssertFiltersByTenant(string collection, BsonDocument filter, bool ownerRequired)
+    {
+        if (collection == _settings.PersonasCollectionName)
+        {
+            // By id the repository checks the loaded document
+            Assert.True(filter.Contains("_id") || filter.Contains("TenantId") || filter.GetValue("Scope", "") == "global",
+                $"Reads personas of all tenants: {filter}");
+        }
+        else if (collection == _settings.PersonaMemoriesCollectionName || collection == _settings.ArenaHistoryCollectionName)
+        {
+            Assert.Contains("TenantId", filter.Names);
+        }
+        else if (collection == _settings.ChatSessionsCollectionName)
+        {
+            Assert.Contains("TenantId", filter.Names);
+            Assert.True(!ownerRequired || filter.Contains("OwnerUserId"), $"Reads chats of all users: {filter}");
+        }
     }
 }

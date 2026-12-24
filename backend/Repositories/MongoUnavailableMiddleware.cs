@@ -32,7 +32,7 @@ public class MongoUnavailableMiddleware
         {
             context.Response.StatusCode = StatusCodes.Status409Conflict;
             await context.Response.WriteAsJsonAsync(
-                new ApiError("Another user change is in progress for this tenant. Try again.", "tenant_busy"));
+                new ApiError("Another change is in progress for this tenant. Try again.", "tenant_busy"));
         }
     }
 
