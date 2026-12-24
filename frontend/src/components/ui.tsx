@@ -5,6 +5,8 @@ import { AlertCircle, Brain, CheckCircle2 } from 'lucide-react';
 export interface Notice {
   kind: 'error' | 'success';
   text: string;
+  /** The chat it is about; the next message in that chat makes it outdated. */
+  chatId?: string;
 }
 
 const SUCCESS_NOTICE_MS = 4000;
@@ -51,8 +53,8 @@ export function Modal({ title, onClose, children }: ModalProps) {
         aria-labelledby={titleId}
         className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full max-h-full overflow-y-auto p-6 space-y-5"
       >
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h3 id={titleId} className="font-bold text-base">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <h3 id={titleId} className="min-w-0 font-bold text-base wrap-anywhere">
             {title}
           </h3>
           <button type="button" onClick={onClose} className="text-xs text-slate-400 hover:text-white">

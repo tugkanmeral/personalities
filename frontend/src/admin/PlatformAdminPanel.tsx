@@ -129,7 +129,8 @@ function TenantsCard({ packages, onPersonasChanged, onNotice }: TenantsCardProps
     if (
       suspend &&
       !window.confirm(
-        `Suspend ${tenant.name}? Its ${plural(tenant.userCount, 'user')} will be signed out and cannot sign in until you activate it again.`
+        // No number: users may have been added since the list was loaded.
+        `Suspend ${tenant.name}? All its users will be signed out and cannot sign in until you activate it again.`
       )
     ) {
       return;

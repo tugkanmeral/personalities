@@ -375,6 +375,15 @@ export function errorText(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Could not reach the server. Please try again.';
 }
 
+/**
+ * For a request that changes data: no answer of the server itself arrived (lost connection, proxy timeout),
+ * so the change may have been made all the same.
+ */
+export function isOutcomeUnknown(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status >= 500 && err.isGeneric;
+  return !isAbortError(err);
+}
+
 export function isAbortError(e: unknown): boolean {
   return e instanceof DOMException && e.name === 'AbortError';
 }

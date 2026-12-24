@@ -34,7 +34,7 @@ import {
 import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
 import { FormModal } from './admin/shared';
 import { TenantAdminPanel } from './admin/TenantAdminPanel';
-import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, readApiError } from './api/client';
+import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from './api/client';
 import { canClonePersona, canDeleteFact, canEditPersona, defaultTab, TabId, visibleTabs } from './auth/access';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { AuthSplash, LoginPage } from './auth/LoginPage';
@@ -61,6 +61,23 @@ import {
 
 const CHAT_MESSAGES_PAGE_SIZE = 10;
 
+/** Tailwind's xl: from here on the memory panel fits beside the chat; below it covers the chat. */
+const WIDE_SCREEN_QUERY = '(min-width: 80rem)';
+
+/** Pauses before looking again for a turn whose answer got lost; the server may still be working on it. */
+const LOST_TURN_RECHECK_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+const LOST_TURN_CHECK_TIMEOUT_MS = 15_000;
+
+/** A chat turn that was sent without an answer coming back. */
+interface LostTurn {
+  sessionId: string;
+  /** Number of messages in the chat before the turn. */
+  countBefore: number;
+  isPartOfTurn: (message: ChatMessage) => boolean;
+  onStored?: () => void;
+  texts: { checking: string; stored: string; missing: string; unknown: string };
+}
+
 interface ChatDraft {
   text: string;
   replyTo: ChatMessage | null;
@@ -79,6 +96,13 @@ const TABS: Record<TabId, { label: string; icon: React.ReactNode }> = {
 
 /** Avatars shown in the chat header before the rest is summed up as "+N". */
 const MAX_HEADER_AVATARS = 4;
+
+const panelToggleClass = (open: boolean) =>
+  `flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition ${
+    open
+      ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
+      : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white'
+  }`;
 
 /** Whether two states of the Studio form hold the same input; the live preview fills the compiled fields on its own. */
 function hasSameInput(a: PersonaCharacter, b: PersonaCharacter): boolean {
@@ -212,6 +236,7 @@ function Workspace() {
   const tabs = visibleTabs(hasPermission, isPlatformContext);
   const [requestedTab, setActiveTab] = useState<TabId | null>(null);
   const activeTab = requestedTab && tabs.includes(requestedTab) ? requestedTab : defaultTab(tabs);
+  const hasPersonaPool = activeTab === 'arena' || activeTab === 'chat' || activeTab === 'studio';
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
   const [personasLoaded, setPersonasLoaded] = useState(false);
   const personasSeqRef = useRef(0);
@@ -221,6 +246,7 @@ function Workspace() {
   const [labelFilter, setLabelFilter] = useState<string>('');
   const [catalog, setCatalog] = useState<FactorCatalog | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
 
   // LLM Provider & Model State
   const [provider, setProvider] = useState<'Gemini' | 'Ollama'>('Ollama');
@@ -252,7 +278,10 @@ function Workspace() {
   const startingChatRef = useRef(false);
   const [compactingMemory, setCompactingMemory] = useState(false);
   const [targetResponderIds, setTargetResponderIds] = useState<string[]>([]);
-  const [showMemoryInspector, setShowMemoryInspector] = useState(true);
+  const [showMemoryInspector, setShowMemoryInspector] = useState(() => window.matchMedia(WIDE_SCREEN_QUERY).matches);
+  // Small screens only: the persona pool and the chat list lie over the content instead of beside it.
+  const [poolOpen, setPoolOpen] = useState(false);
+  const [chatListOpen, setChatListOpen] = useState(false);
   const [recentMemoryBanner, setRecentMemoryBanner] = useState<PersonaMemoryFact[]>([]);
   const [chatToastWarnings, setChatToastWarnings] = useState<ChatTurnError[]>([]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -268,6 +297,8 @@ function Workspace() {
   chatSessionsRef.current = chatSessions;
   // Answers that were still on their way must not bring a deleted chat back.
   const deletedChatIdsRef = useRef(new Set<string>());
+  /** The turn being looked for per chat id; a newer turn in the same chat ends the search. */
+  const lostTurnsRef = useRef(new Map<string, LostTurn>());
   // Chats the server refused to continue because a participant is not visible any more.
   const [unavailableSessionIds, setUnavailableSessionIds] = useState<ReadonlySet<string>>(new Set());
   const { text: chatInput, replyTo: replyToMessage } =
@@ -306,8 +337,24 @@ function Workspace() {
   useEffect(() => {
     const controller = new AbortController();
     loadInitialData(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // A later check would run in the session or tenant that comes next.
+      lostTurnsRef.current.clear();
+    };
   }, []);
+
+  useEffect(() => {
+    const query = window.matchMedia(WIDE_SCREEN_QUERY);
+    const onChange = () => setShowMemoryInspector(query.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    setPoolOpen(false);
+    setChatListOpen(false);
+  }, [activeTab]);
 
   async function reportFailure(res: Response, fallback: string) {
     const { message } = await readApiError(res);
@@ -393,7 +440,13 @@ function Workspace() {
 
   async function loadStatus(signal: AbortSignal) {
     if (!canConfigureLlm) return;
-    const st = await apiJson<SystemStatus>('/api/status', { signal });
+    let st: SystemStatus;
+    try {
+      st = await apiJson<SystemStatus>('/api/status', { signal });
+    } catch (err) {
+      if (!isAbortError(err)) setStatusFailed(true);
+      throw err;
+    }
     setStatus(st);
     if (st.defaultProvider === 'Gemini' || st.defaultProvider === 'Ollama') {
       setProvider(st.defaultProvider);
@@ -681,6 +734,7 @@ function Workspace() {
       // Another persona or new edits in the Studio by now: opening the copy would throw them away.
       if (openedRef.current === opened && hasSameInput(editingPersonaRef.current, shown)) {
         openPersona(clone);
+        setPoolOpen(false);
         setActiveTab('studio');
         setNotice({ kind: 'success', text });
       } else {
@@ -716,7 +770,7 @@ function Workspace() {
   }
 
   function toSessionSummary(sess: ChatSession): ChatSession {
-    const total = sess.totalMessagesCount ?? sess.contextMetrics?.totalMessageCount ?? sess.messages.length;
+    const total = messageCountOf(sess);
     return {
       ...sess,
       messages: [],
@@ -812,6 +866,25 @@ function Workspace() {
     }
   }
 
+  function messageCountOf(sess: ChatSession): number {
+    return sess.totalMessagesCount ?? sess.contextMetrics?.totalMessageCount ?? sess.messages.length;
+  }
+
+  function showChatSession(detail: ChatSession) {
+    pendingScrollModeRef.current = 'instant-bottom';
+    activeChatSessionRef.current = detail;
+    setActiveChatSession(detail);
+    updateSessionSummary(detail);
+  }
+
+  function updateSessionSummary(detail: ChatSession) {
+    setChatSessions((prev) =>
+      prev.some((s) => s.id === detail.id)
+        ? prev.map((s) => (s.id === detail.id ? toSessionSummary(detail) : s))
+        : [toSessionSummary(detail), ...prev]
+    );
+  }
+
   async function loadChatSessionLatest(sessionId: string) {
     const loadSeq = ++chatLoadSeqRef.current;
     pendingChatIdRef.current = sessionId;
@@ -826,14 +899,7 @@ function Workspace() {
       if (res.ok) {
         const detail: ChatSession = await res.json();
         if (loadSeq !== chatLoadSeqRef.current) return;
-        pendingScrollModeRef.current = 'instant-bottom';
-        activeChatSessionRef.current = detail;
-        setActiveChatSession(detail);
-        setChatSessions((prev) =>
-          prev.some((s) => s.id === detail.id)
-            ? prev.map((s) => (s.id === detail.id ? toSessionSummary(detail) : s))
-            : [toSessionSummary(detail), ...prev]
-        );
+        showChatSession(detail);
       } else {
         await reportFailure(res, 'Could not open the chat.');
       }
@@ -953,6 +1019,8 @@ function Workspace() {
         setActiveChatSession(created);
         setTargetResponderIds([]);
         setRecentMemoryBanner([]);
+        setPoolOpen(false);
+        setChatListOpen(false);
         setActiveTab('chat');
       } else {
         await reportFailure(res, 'Could not start the chat.');
@@ -966,6 +1034,12 @@ function Workspace() {
     }
   }
 
+  /** For notices: the user may be looking at another chat or tab by now. */
+  function chatName(sessionId: string): string {
+    const title = chatSessionsRef.current.find((s) => s.id === sessionId)?.title;
+    return title ? `"${title.length > 60 ? `${title.slice(0, 60)}…` : title}"` : 'The chat';
+  }
+
   /** Handles the answers after which the chat itself needs attention; false leaves the error to the caller. */
   async function handleChatRejection(error: ApiError, sessionId: string, outcome: string): Promise<boolean> {
     // The user has deleted this chat meanwhile, so there is nothing left to report.
@@ -977,10 +1051,7 @@ function Workspace() {
       return true;
     }
     if (error.code === 'session_conflict') {
-      // Named, because the user may be looking at another chat or tab by now.
-      const title = chatSessionsRef.current.find((s) => s.id === sessionId)?.title;
-      const name = title ? `"${title.length > 60 ? `${title.slice(0, 60)}…` : title}"` : 'The chat';
-      setNotice({ kind: 'error', text: `${name} was changed by another request at the same time. ${outcome}` });
+      setNotice({ kind: 'error', chatId: sessionId, text: `${chatName(sessionId)} was changed by another request at the same time. ${outcome}` });
       // Another chat the user has opened meanwhile stays open; this one is loaded fresh when it is opened again.
       const shownId = pendingChatIdRef.current ?? activeChatSessionRef.current?.id;
       if (shownId === sessionId) await loadChatSessionLatest(sessionId);
@@ -989,13 +1060,13 @@ function Workspace() {
     return false;
   }
 
+  /** For a new message in the chat: what was said about the previous one would invite sending it twice. */
+  function forgetLastTurnProblem(sessionId: string) {
+    lostTurnsRef.current.delete(sessionId);
+    setNotice((prev) => (prev?.chatId === sessionId ? null : prev));
+  }
+
   function showChatFailure(title: string, err: unknown) {
-    let text = errorText(err);
-    if (err instanceof ApiError && err.isGeneric) {
-      text = canConfigureLlm
-        ? `${err.message} Please check your LLM provider settings.`
-        : 'The AI service could not answer. Please try again.';
-    }
     setChatToastWarnings([
       {
         personaId: 'system',
@@ -1003,9 +1074,67 @@ function Workspace() {
         avatarEmoji: '⚠️',
         provider,
         model: provider === 'Gemini' ? geminiModel : ollamaModel,
-        errorMessage: text,
+        errorMessage: errorText(err),
       },
     ]);
+  }
+
+  /** Looks once for a turn whose answer got lost and shows the chat as it is on the server. Never sends anything again. */
+  async function findLostTurn(turn: LostTurn): Promise<'stored' | 'missing' | 'unknown' | 'dropped'> {
+    const { sessionId } = turn;
+    const isDropped = () => lostTurnsRef.current.get(sessionId) !== turn || deletedChatIdsRef.current.has(sessionId);
+    try {
+      // The user's message comes first in a turn, followed by one reply per persona.
+      const participants = chatSessionsRef.current.find((s) => s.id === sessionId)?.participants.length ?? 0;
+      const detail = await apiJson<ChatSession>(
+        `/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE + participants}`,
+        { signal: AbortSignal.timeout(LOST_TURN_CHECK_TIMEOUT_MS) }
+      );
+      if (isDropped()) return 'dropped';
+
+      const startIndex = detail.messagesStartIndex ?? 0;
+      const stored = detail.messages.some((m, i) => startIndex + i >= turn.countBefore && turn.isPartOfTurn(m));
+      const shown = activeChatSessionRef.current;
+      if (shown?.id === sessionId && pendingChatIdRef.current === null) {
+        if (messageCountOf(detail) !== messageCountOf(shown)) showChatSession(detail);
+      } else {
+        updateSessionSummary(detail);
+      }
+      if (!stored) return 'missing';
+
+      lostTurnsRef.current.delete(sessionId);
+      turn.onStored?.();
+      await refreshPersonas(); // the turn may have added memories
+      return 'stored';
+    } catch (err) {
+      return isAbortError(err) || isDropped() ? 'dropped' : 'unknown';
+    }
+  }
+
+  /** Resolves after the first look; the later ones run in the background. */
+  async function trackLostTurn(turn: LostTurn) {
+    const { sessionId, texts } = turn;
+    if (deletedChatIdsRef.current.has(sessionId)) return;
+    lostTurnsRef.current.set(sessionId, turn);
+    const say = (kind: Notice['kind'], text: string) =>
+      setNotice({ kind, chatId: sessionId, text: `The server did not answer (${chatName(sessionId)}). ${text}` });
+
+    say('error', texts.checking);
+    const first = await findLostTurn(turn);
+    if (first === 'dropped') return;
+    say(first === 'stored' ? 'success' : 'error', texts[first]);
+    if (first === 'stored') return;
+
+    void (async () => {
+      for (const delay of LOST_TURN_RECHECK_DELAYS_MS) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (lostTurnsRef.current.get(sessionId) !== turn) return;
+        const result = await findLostTurn(turn);
+        if (result === 'stored') say('success', texts.stored);
+        if (result === 'stored' || result === 'dropped') return;
+      }
+      if (lostTurnsRef.current.get(sessionId) === turn) lostTurnsRef.current.delete(sessionId);
+    })();
   }
 
   async function handleSendChatMessage(e?: React.FormEvent) {
@@ -1017,6 +1146,8 @@ function Workspace() {
     const messageContent = chatInput.trim();
     const previousReplyTarget = replyToMessage;
     const targetMsgId = replyToMessage?.id;
+    const countBefore = messageCountOf(activeChatSession);
+    forgetLastTurnProblem(sessionId);
     // Goes back to the chat it was written in, whichever chat is open by then; newer content wins.
     const restoreDraft = () =>
       updateChatDraft(sessionId, (prev) => ({
@@ -1056,20 +1187,43 @@ function Workspace() {
           await refreshPersonas();
         }
       } else {
-        restoreDraft();
-        const error = await readApiError(res);
-        const handled = await handleChatRejection(
-          error,
-          sessionId,
-          "Your message was not sent. The text is kept in that chat's input box."
-        );
-        if (!handled) showChatFailure('Message not sent', error);
+        throw await readApiError(res);
       }
     } catch (err) {
       if (isAbortError(err)) return;
       console.error('Failed to send chat message:', err);
       restoreDraft();
-      showChatFailure('Message not sent', err);
+      if (isOutcomeUnknown(err)) {
+        await trackLostTurn({
+          sessionId,
+          countBefore,
+          isPartOfTurn: messageContent
+            ? (m) => m.role === 'user' && m.content === messageContent
+            : (m) => m.role !== 'user' && m.replyToMessageId === targetMsgId,
+          // Only the draft that was sent; anything typed since then stays.
+          onStored: () =>
+            updateChatDraft(sessionId, (prev) =>
+              prev.text.trim() === messageContent && prev.replyTo?.id === targetMsgId ? EMPTY_CHAT_DRAFT : prev
+            ),
+          texts: {
+            checking: 'Checking whether your message was saved…',
+            stored: 'Your message was saved all the same.',
+            missing:
+              'Your message is not in the chat yet, but it may still be on its way. The text is kept in the input box; check the chat before you send it again.',
+            unknown:
+              'Your message may have been saved or not. The text is kept in the input box; check the chat before you send it again.',
+          },
+        });
+        return;
+      }
+      const handled =
+        err instanceof ApiError &&
+        (await handleChatRejection(
+          err,
+          sessionId,
+          "Your message was not sent. The text is kept in that chat's input box."
+        ));
+      if (!handled) showChatFailure('Message not sent', err);
     } finally {
       setChatSending(false);
     }
@@ -1082,6 +1236,8 @@ function Workspace() {
     if (!activeChatSession || chatSending || chatUnavailable || responderPersonaIds.length === 0) return;
 
     const sessionId = activeChatSession.id;
+    const countBefore = messageCountOf(activeChatSession);
+    forgetLastTurnProblem(sessionId);
     setChatSending(true);
     setRecentMemoryBanner([]);
     setChatToastWarnings([]);
@@ -1110,14 +1266,29 @@ function Workspace() {
           await refreshPersonas();
         }
       } else {
-        const error = await readApiError(res);
-        const handled = await handleChatRejection(error, sessionId, 'No reply was requested. Please try again.');
-        if (!handled) showChatFailure('No reply received', error);
+        throw await readApiError(res);
       }
     } catch (err) {
       if (isAbortError(err)) return;
       console.error('Failed to trigger persona-to-persona reply:', err);
-      showChatFailure('No reply received', err);
+      if (isOutcomeUnknown(err)) {
+        await trackLostTurn({
+          sessionId,
+          countBefore,
+          isPartOfTurn: (m) => m.role !== 'user' && m.replyToMessageId === targetMsg.id,
+          texts: {
+            checking: 'Checking whether the reply was saved…',
+            stored: 'The reply was saved all the same.',
+            missing: 'The reply is not in the chat yet, but it may still be on its way. Check the chat before you ask again.',
+            unknown: 'The reply may have been saved or not. Check the chat before you ask again.',
+          },
+        });
+        return;
+      }
+      const handled =
+        err instanceof ApiError &&
+        (await handleChatRejection(err, sessionId, 'No reply was requested. Please try again.'));
+      if (!handled) showChatFailure('No reply received', err);
     } finally {
       setChatSending(false);
     }
@@ -1280,9 +1451,10 @@ function Workspace() {
   }
 
   return (
-    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
+    // The minimum height lets the page scroll on short screens (a phone in landscape) instead of hiding the composer.
+    <div className="h-dvh min-h-[34rem] overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
       {/* TOP HEADER */}
-      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-30 px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-30 px-6 max-sm:px-4 py-3.5 max-sm:py-2.5 flex flex-wrap items-center justify-between gap-4 max-sm:gap-2.5">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center shadow-lg shadow-indigo-500/20">
             <Brain className="w-6 h-6 text-white" />
@@ -1290,11 +1462,11 @@ function Workspace() {
           <div>
             <h1 className="text-lg font-bold tracking-tight flex items-center gap-2">
               PersonaLab
-              <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+              <span className="max-sm:hidden text-xs font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
                 Hybrid JSON + MD Engine
               </span>
             </h1>
-            <p className="text-xs text-slate-400">
+            <p className="max-sm:hidden text-xs text-slate-400">
               Synthetic Persona Builder & Multi-Agent Decision Arena (.NET + MongoDB)
             </p>
           </div>
@@ -1304,7 +1476,7 @@ function Workspace() {
         <div
           className={`flex items-center max-w-full overflow-x-auto bg-slate-950 p-1 rounded-xl border border-slate-800 ${
             // With the operator controls the header needs two rows; the tabs take the second one.
-            canConfigureLlm ? 'order-last min-[2300px]:order-none' : ''
+            canConfigureLlm ? 'order-last min-[2300px]:order-none' : 'max-sm:order-last'
           }`}
         >
           {tabs.map((tab) => (
@@ -1322,7 +1494,7 @@ function Workspace() {
         </div>
 
         {/* RIGHT: STATUS & LLM ENGINE SELECTOR */}
-        <div className="flex items-center gap-3">
+        <div className="flex max-xl:flex-wrap items-center max-xl:justify-end gap-3 max-w-full max-xl:ml-auto">
           {/* Infrastructure state and the LLM choice are for the platform operator only. */}
           {canConfigureLlm && (
             <>
@@ -1331,16 +1503,30 @@ function Workspace() {
                 title={
                   status?.mongoConnected
                     ? `Connected to MongoDB${status.databaseName ? ` (${status.databaseName})` : ''}`
-                    : 'MongoDB unavailable'
+                    : status
+                    ? 'MongoDB unavailable'
+                    : statusFailed
+                    ? 'The server did not report the database state'
+                    : 'Waiting for the server'
                 }
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
                   status?.mongoConnected
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                    : status
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                    : 'bg-slate-800/60 border-slate-700 text-slate-400'
                 }`}
               >
                 <Database className="w-3.5 h-3.5" />
-                {status?.mongoConnected ? 'MongoDB Active' : 'Database Offline'}
+                <span className="max-sm:sr-only">
+                  {status?.mongoConnected
+                    ? 'MongoDB Active'
+                    : status
+                    ? 'Database Offline'
+                    : statusFailed
+                    ? 'Database Unknown'
+                    : 'Checking Database…'}
+                </span>
               </div>
 
               {/* LLM Provider Selector */}
@@ -1382,11 +1568,48 @@ function Workspace() {
         </div>
       </header>
 
+      {/* SMALL SCREENS: OPEN THE PERSONA POOL AND THE CHAT LIST */}
+      {hasPersonaPool && (
+        <div className="lg:hidden shrink-0 flex gap-2 px-4 py-2 border-b border-slate-800 bg-slate-900/60">
+          <button
+            type="button"
+            aria-expanded={poolOpen}
+            onClick={() => setPoolOpen((prev) => !prev)}
+            className={panelToggleClass(poolOpen)}
+          >
+            <Users className="w-3.5 h-3.5" />
+            {activeTab === 'studio' ? 'Personas' : `Personas (${selectedPersonaIds.length} selected)`}
+          </button>
+          {activeTab === 'chat' && (
+            <button
+              type="button"
+              aria-expanded={chatListOpen}
+              onClick={() => {
+                setPoolOpen(false);
+                setChatListOpen((prev) => !prev);
+              }}
+              className={`md:hidden ${panelToggleClass(chatListOpen)}`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Chats ({chatSessions.length})
+            </button>
+          )}
+        </div>
+      )}
+
       {/* MAIN CONTENT */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {poolOpen && (
+          <div className="lg:hidden absolute inset-0 z-10 bg-black/60" onClick={() => setPoolOpen(false)} />
+        )}
+
         {/* LEFT SIDEBAR: PERSONA POOL */}
-        {(activeTab === 'arena' || activeTab === 'chat' || activeTab === 'studio') && (
-        <aside className="w-80 min-h-0 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0">
+        {hasPersonaPool && (
+        <aside
+          className={`${
+            poolOpen ? 'flex' : 'hidden lg:flex'
+          } flex-col shrink-0 w-80 max-w-[88%] min-h-0 max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-20 border-r border-slate-800 bg-slate-900 lg:bg-slate-900/40 wrap-anywhere`}
+        >
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4 text-indigo-400" />
@@ -1402,6 +1625,7 @@ function Workspace() {
                     id: undefined,
                     name: 'New Persona',
                   });
+                  setPoolOpen(false);
                   setActiveTab('studio');
                 }}
                 className="flex items-center gap-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1.5 rounded-lg font-medium transition"
@@ -1525,11 +1749,12 @@ function Workspace() {
                       toggleSelectPersona(p.id);
                     } else {
                       openPersona(p);
+                      setPoolOpen(false);
                     }
                   }}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
                       {(activeTab === 'arena' || activeTab === 'chat') && (
                         <div className="text-indigo-400">
                           {isSelected ? (
@@ -1540,7 +1765,7 @@ function Workspace() {
                         </div>
                       )}
                       <span className="text-2xl">{p.avatarEmoji}</span>
-                      <div>
+                      <div className="min-w-0">
                         <h3 className="font-semibold text-sm text-slate-100">{p.name}</h3>
                         <p className="text-xs text-slate-400 line-clamp-1">
                           {p.demographics.age}yo • {p.demographics.city}
@@ -1563,6 +1788,7 @@ function Workspace() {
                         <button
                           onClick={() => {
                             openPersona(p);
+                            setPoolOpen(false);
                             setActiveTab('studio');
                           }}
                           title={canEdit ? 'Edit Persona Factors' : 'View package persona'}
@@ -1703,7 +1929,7 @@ function Workspace() {
                       </span>
                     ))}
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex max-sm:flex-wrap gap-2">
                     <input
                       type="text"
                       value={newOptionInput}
@@ -1718,7 +1944,7 @@ function Workspace() {
                         }
                       }}
                       placeholder="Add an option (e.g., Technology news) and press Enter..."
-                      className="flex-1 rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                      className="flex-1 max-sm:basis-full min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
                     />
                     <button
                       type="button"
@@ -1744,8 +1970,8 @@ function Workspace() {
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
-                  <div className="text-xs text-slate-400 flex items-center gap-2">
+                <div className="flex max-sm:flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+                  <div className="text-xs text-slate-400 flex max-sm:flex-wrap items-center gap-2 min-w-0">
                     <Cpu className="w-4 h-4 text-indigo-400" />
                     {canConfigureLlm && (
                       <>
@@ -1762,7 +1988,7 @@ function Workspace() {
                   <button
                     type="submit"
                     disabled={arenaLoading || selectedPersonaIds.length === 0}
-                    className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition"
+                    className="shrink-0 flex items-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition"
                   >
                     <Send className="w-4 h-4" />
                     {arenaLoading
@@ -1774,10 +2000,10 @@ function Workspace() {
 
               {/* RESULT CARDS */}
               {arenaResponse && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-base font-bold text-slate-200 flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-indigo-400" />
+                <div className="space-y-4 wrap-anywhere">
+                  <div className="flex max-md:flex-col md:items-center justify-between gap-x-4 gap-y-1">
+                    <h2 className="shrink-0 text-base font-bold text-slate-200 flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 shrink-0 text-indigo-400" />
                       Persona Responses & Inner Monologue Analysis
                     </h2>
                     <span className="text-xs text-slate-500">
@@ -1850,7 +2076,7 @@ function Workspace() {
                                           : 'bg-slate-950 border border-slate-800 text-slate-400'
                                       }`}
                                     >
-                                      <span className="w-5 h-5 rounded-full bg-slate-900 flex items-center justify-center text-[11px] font-bold">
+                                      <span className="w-5 h-5 shrink-0 rounded-full bg-slate-900 flex items-center justify-center text-[11px] font-bold">
                                         {idx + 1}
                                       </span>
                                       <span>{item}</span>
@@ -1928,9 +2154,13 @@ function Workspace() {
             </div>
           ) : activeTab === 'chat' ? (
             /* ================= PERSONA CHAT VIEW (1-ON-1 & GROUP + MEMORY INSPECTOR) ================= */
-            <div className="h-full flex overflow-hidden">
-              {/* 1. CHAT SESSIONS LIST COLUMN */}
-              <div className="w-72 border-r border-slate-800 bg-slate-900/30 flex flex-col shrink-0">
+            <div className="relative h-full flex overflow-hidden">
+              {/* 1. CHAT SESSIONS LIST COLUMN (covers the conversation on small screens) */}
+              <div
+                className={`${
+                  chatListOpen ? 'flex' : 'hidden md:flex'
+                } flex-col shrink-0 w-full md:w-72 max-md:absolute max-md:inset-0 max-md:z-10 border-r border-slate-800 bg-slate-950 md:bg-slate-900/30 wrap-anywhere`}
+              >
                 <div className="p-3.5 border-b border-slate-800 flex items-center justify-between">
                   <div>
                     <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
@@ -1975,6 +2205,7 @@ function Workspace() {
                           onClick={() => {
                             setTargetResponderIds([]);
                             setRecentMemoryBanner([]);
+                            setChatListOpen(false);
                             loadChatSessionLatest(sess.id);
                             if (isBlocked(sess)) recheckPersonas();
                           }}
@@ -2052,7 +2283,7 @@ function Workspace() {
               </div>
 
               {/* 2. CENTER CONVERSATION STREAM & COMPOSER */}
-              <div className="flex-1 flex flex-col bg-slate-950 overflow-hidden">
+              <div className="flex-1 min-w-0 flex flex-col bg-slate-950 overflow-hidden">
                 {!activeChatSession ? (
                   <div className="flex-1 flex flex-col items-center justify-center p-8 text-center max-w-lg mx-auto space-y-4">
                     <div className="w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -2227,7 +2458,7 @@ function Workspace() {
                     <div
                       ref={messagesContainerRef}
                       onScroll={handleMessagesScroll}
-                      className="flex-1 overflow-y-auto p-5 space-y-4"
+                      className="flex-1 overflow-y-auto p-5 max-sm:p-3 space-y-4 wrap-anywhere"
                     >
                       {/* Upward Pagination Loader / Older Messages Trigger */}
                       {activeChatSession.hasMoreMessages && (
@@ -2302,7 +2533,7 @@ function Workspace() {
                             return (
                               <div key={msg.id} className="flex justify-end">
                                 <div
-                                  className={`max-w-xl bg-indigo-600 text-white rounded-2xl rounded-br-sm px-4 py-3 shadow-md space-y-1.5 border ${
+                                  className={`min-w-0 max-w-xl bg-indigo-600 text-white rounded-2xl rounded-br-sm px-4 py-3 shadow-md space-y-1.5 border ${
                                     isSelectedTarget ? 'border-amber-300 ring-2 ring-amber-400/40' : 'border-transparent'
                                   }`}
                                 >
@@ -2362,13 +2593,13 @@ function Workspace() {
                                 {msg.avatarEmoji || '🧑'}
                               </button>
                               <div
-                                className={`max-w-2xl bg-slate-900/90 border rounded-2xl rounded-tl-sm px-4 py-3 shadow-md space-y-2 ${
+                                className={`min-w-0 max-w-2xl bg-slate-900/90 border rounded-2xl rounded-tl-sm px-4 py-3 shadow-md space-y-2 ${
                                   isSelectedTarget
                                     ? 'border-purple-500 ring-2 ring-purple-500/30'
                                     : 'border-slate-800'
                                 }`}
                               >
-                                <div className="flex items-center justify-between gap-4">
+                                <div className="flex max-sm:flex-wrap items-center justify-between gap-x-4 gap-y-1">
                                   <span className="text-xs font-bold text-indigo-300">
                                     {msg.personaName || 'Persona'}
                                   </span>
@@ -2628,8 +2859,8 @@ function Workspace() {
 
               {/* 3. RIGHT MEMORY, TOKEN OPTIMIZATION & PRIVACY INSPECTOR DRAWER */}
               {activeChatSession && showMemoryInspector && (
-                <div className="w-80 xl:w-96 border-l border-slate-800 bg-slate-900/50 flex flex-col shrink-0 overflow-y-auto p-4 space-y-4">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <div className="w-80 xl:w-96 max-w-full max-xl:absolute max-xl:inset-y-0 max-xl:right-0 max-xl:z-10 border-l border-slate-800 bg-slate-900 xl:bg-slate-900/50 flex flex-col shrink-0 overflow-y-auto p-4 space-y-4 wrap-anywhere">
+                  <div className="flex items-start justify-between border-b border-slate-800 pb-2.5">
                     <div>
                       <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
                         <Brain className="w-4 h-4" />
@@ -2640,6 +2871,13 @@ function Workspace() {
                       </p>
                       <p className="text-[11px] text-amber-300/90 mt-1">Shared with everyone in your workspace.</p>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowMemoryInspector(false)}
+                      className="xl:hidden text-xs text-slate-400 hover:text-white p-1.5"
+                    >
+                      Close
+                    </button>
                   </div>
 
                   {/* Card 1: Token Consumption & Sliding Window Telemetry */}
@@ -3967,7 +4205,7 @@ function Workspace() {
 
       {/* FLOATING TOASTS: ACTION FAILURES AND LLM API ERRORS / QUOTA LIMITS */}
       {(notice || chatToastWarnings.length > 0) && (
-        <div className="fixed top-20 right-6 z-50 max-w-md w-full space-y-2.5 pointer-events-auto">
+        <div className="fixed top-20 right-6 z-50 max-w-md w-[calc(100%-3rem)] space-y-2.5 pointer-events-auto">
           {notice && <NoticeToast notice={notice} onDismiss={() => setNotice(null)} />}
           {chatToastWarnings.map((warn, idx) => (
             <div
