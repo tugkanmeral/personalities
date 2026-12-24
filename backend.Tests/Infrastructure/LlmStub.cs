@@ -1,16 +1,25 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 
 namespace Personalities.Api.Tests.Infrastructure;
 
-public sealed record LlmCall(string System, string User)
+/// <summary>What reached the LLM. ApiKey is null for Ollama, which has none.</summary>
+public sealed record LlmCall(string System, string User, string Provider, string Model, string? ApiKey)
 {
     public string Text => $"{System}\n{User}";
 
     /// <summary>Summarizing a chat is the only call without a persona.</summary>
     public bool IsCompaction => System.Length == 0;
+}
+
+/// <summary>Throw it from LlmStub.Reply to answer with an error of the provider.</summary>
+public sealed class LlmFailure(int status, string body) : Exception
+{
+    public int Status => status;
+    public string Body => body;
 }
 
 /// <summary>
@@ -25,9 +34,14 @@ public sealed class LlmStub : IAsyncDisposable
     private readonly HttpListener _listener = new();
     private readonly Task _loop;
     private readonly ConcurrentQueue<LlmCall> _calls = new();
+    private int _modelListRequests;
 
     public string BaseUrl { get; }
     public IReadOnlyList<LlmCall> Calls => _calls.ToArray();
+
+    /// <summary>How often the application asked for the installed models.</summary>
+    public int ModelListRequests => Volatile.Read(ref _modelListRequests);
+
     public Func<LlmCall, Task<string>> Reply { get; set; } = DefaultReply;
 
     public LlmStub()
@@ -114,17 +128,22 @@ public sealed class LlmStub : IAsyncDisposable
     {
         try
         {
-            object answer = new { models = Array.Empty<object>() }; // GET /api/tags
-            if (context.Request.HttpMethod == "POST")
+            object answer;
+            if (context.Request.HttpMethod == "GET")
+            {
+                Interlocked.Increment(ref _modelListRequests);
+                answer = new { models = new[] { new { name = "stub-model" } } }; // /api/tags
+            }
+            else
             {
                 using var body = await JsonDocument.ParseAsync(context.Request.InputStream);
                 var messages = body.RootElement.GetProperty("messages").EnumerateArray()
                     .ToLookup(m => m.GetProperty("role").GetString(), m => m.GetProperty("content").GetString());
-                var call = new LlmCall(string.Join("\n", messages["system"]), string.Join("\n", messages["user"]));
-                _calls.Enqueue(call);
+                var call = new LlmCall(string.Join("\n", messages["system"]), string.Join("\n", messages["user"]),
+                    "Ollama", body.RootElement.GetProperty("model").GetString()!, ApiKey: null);
                 answer = new
                 {
-                    message = new { role = "assistant", content = await Reply(call) },
+                    message = new { role = "assistant", content = await RecordAsync(call) },
                     prompt_eval_count = PromptTokens,
                     eval_count = CompletionTokens
                 };
@@ -134,10 +153,63 @@ public sealed class LlmStub : IAsyncDisposable
             await context.Response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(answer));
             context.Response.Close();
         }
+        catch (LlmFailure failure)
+        {
+            context.Response.StatusCode = failure.Status;
+            await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(failure.Body));
+            context.Response.Close();
+        }
         catch (Exception)
         {
             context.Response.Abort(); // the application reports an LLM error
         }
+    }
+
+    private Task<string> RecordAsync(LlmCall call)
+    {
+        _calls.Enqueue(call);
+        return Reply(call);
+    }
+
+    /// <summary>
+    /// Answers every request to another machine in place of Gemini, so a test can offer provider "Gemini" without
+    /// ever calling it. Requests to this machine pass.
+    /// </summary>
+    public DelegatingHandler InterceptGemini() => new GeminiInterceptor(this);
+
+    private sealed class GeminiInterceptor(LlmStub stub) : DelegatingHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var url = request.RequestUri!;
+            if (url.IsLoopback)
+            {
+                return await base.SendAsync(request, ct);
+            }
+
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            var system = body.RootElement.TryGetProperty("systemInstruction", out var instruction) ? TextOf(instruction) : "";
+            var model = Uri.UnescapeDataString(url.Segments[^1]).Split(':')[0];
+            var key = System.Web.HttpUtility.ParseQueryString(url.Query)["key"];
+            var call = new LlmCall(system, TextOf(body.RootElement.GetProperty("contents")[0]), "Gemini", model, key);
+            try
+            {
+                var text = await stub.RecordAsync(call);
+                return Json(200, JsonSerializer.Serialize(
+                    new { candidates = new[] { new { content = new { parts = new[] { new { text } } } } } }));
+            }
+            catch (LlmFailure failure)
+            {
+                return Json(failure.Status, failure.Body);
+            }
+        }
+
+        private static string TextOf(JsonElement content) => content.GetProperty("parts")[0].GetProperty("text").GetString()!;
+
+        private static HttpResponseMessage Json(int status, string body) => new((HttpStatusCode)status)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
     }
 
     public async ValueTask DisposeAsync()

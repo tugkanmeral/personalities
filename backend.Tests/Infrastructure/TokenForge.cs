@@ -28,7 +28,7 @@ public sealed class TokenForge
             [AppClaims.Email] = user.Email,
             [AppClaims.Name] = user.DisplayName,
             [AppClaims.Role] = user.Role,
-            [AppClaims.Permission] = Permissions.Resolve(user.Role, null, null).ToArray(),
+            [AppClaims.Permission] = Permissions.Resolve(user.Role, user.ExtraPermissions, user.RevokedPermissions).ToArray(),
             [AppClaims.SecurityStamp] = user.SecurityStamp,
             [AppClaims.TokenId] = Guid.NewGuid().ToString("N")
         };

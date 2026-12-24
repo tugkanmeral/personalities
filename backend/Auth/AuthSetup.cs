@@ -53,7 +53,7 @@ public static class AuthSetup
             .BindConfiguration("JwtSettings")
             .PostConfigure<IConfiguration>((o, config) =>
             {
-                o.SigningKey = ValueOrFallback(o.SigningKey, config["JWT_SIGNING_KEY"]);
+                o.SigningKey = ConfigPlaceholders.ValueOrFallback(o.SigningKey, config["JWT_SIGNING_KEY"]);
             })
             .Validate(o => !ConfigPlaceholders.IsUnset(o.SigningKey) &&
                            Encoding.UTF8.GetByteCount(o.SigningKey) >= MinSigningKeyBytes,
@@ -69,22 +69,11 @@ public static class AuthSetup
             .BindConfiguration("BootstrapGodSettings")
             .PostConfigure<IConfiguration>((o, config) =>
             {
-                o.Email = ValueOrFallback(o.Email, config["BOOTSTRAP_GOD_EMAIL"]);
-                o.Password = ValueOrFallback(o.Password, config["BOOTSTRAP_GOD_PASSWORD"]);
+                o.Email = ConfigPlaceholders.ValueOrFallback(o.Email, config["BOOTSTRAP_GOD_EMAIL"]);
+                o.Password = ConfigPlaceholders.ValueOrFallback(o.Password, config["BOOTSTRAP_GOD_PASSWORD"]);
             });
 
         services.AddOptions<AuthRateLimitSettings>().BindConfiguration("AuthRateLimitSettings");
-    }
-
-    /// <summary>The configured value, else the environment variable, else empty. Placeholders count as unset.</summary>
-    private static string ValueOrFallback(string value, string? fallback)
-    {
-        if (!ConfigPlaceholders.IsUnset(value))
-        {
-            return value;
-        }
-
-        return ConfigPlaceholders.IsUnset(fallback) ? string.Empty : fallback!;
     }
 
     private static void AddJwtBearer(IServiceCollection services)

@@ -21,6 +21,9 @@ public sealed class ApiFixture : IAsyncLifetime
     /// <summary>Extra settings for the shared host.</summary>
     public IReadOnlyDictionary<string, string?>? Overrides { get; init; }
 
+    /// <summary>Extra services for the shared host.</summary>
+    public Action<Microsoft.Extensions.DependencyInjection.IServiceCollection>? ConfigureServices { get; init; }
+
     public TestSecrets Secrets { get; } = new();
     public TestDatabase Database { get; } = new();
     public ApiFactory Factory { get; private set; } = null!;
@@ -30,7 +33,7 @@ public sealed class ApiFixture : IAsyncLifetime
     {
         try
         {
-            Factory = await CreateFactory(Overrides).StartAsync();
+            Factory = await CreateFactory(Overrides, ConfigureServices).StartAsync();
             Client = Factory.CreateApiClient();
         }
         catch

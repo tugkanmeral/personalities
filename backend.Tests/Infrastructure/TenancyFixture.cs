@@ -1,8 +1,10 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using Personalities.Api.Auth;
 using Personalities.Api.Models;
+using Personalities.Api.Services;
 
 namespace Personalities.Api.Tests.Infrastructure;
 
@@ -23,13 +25,14 @@ public sealed class TenancyFixture : IAsyncLifetime
     private ApiFixture _api = null!;
 
     public LlmStub Llm { get; } = new();
+    public ApiFixture Api => _api;
     public ApiFactory Host => _api.Factory;
     public TestDatabase Database => _api.Database;
     public Caller God { get; private set; } = null!;
 
     public async Task InitializeAsync()
     {
-        _api = new ApiFixture { Overrides = LlmSettings };
+        _api = new ApiFixture { Overrides = LlmSettings, ConfigureServices = InterceptGemini };
         await _api.InitializeAsync();
         God = CallerFor(await Database.Users.Find(x => x.Role == Roles.God).SingleAsync());
     }
@@ -43,11 +46,31 @@ public sealed class TenancyFixture : IAsyncLifetime
     private Dictionary<string, string?> LlmSettings => new()
     {
         ["LlmSettings:DefaultProvider"] = "Ollama",
-        ["LlmSettings:Ollama:BaseUrl"] = Llm.BaseUrl
+        ["LlmSettings:Ollama:BaseUrl"] = Llm.BaseUrl,
+        ["LlmSettings:Ollama:DefaultModel"] = "stub-model"
     };
 
-    /// <summary>Another application on the same database, for tests that disturb it.</summary>
-    public Task<ApiFactory> StartHostAsync() => _api.CreateFactory(LlmSettings).StartAsync();
+    private void InterceptGemini(IServiceCollection services) =>
+        services.AddHttpClient<LlmOrchestratorService>().AddHttpMessageHandler(Llm.InterceptGemini);
+
+    /// <summary>Another application on the same database, for tests that disturb it or need other settings.</summary>
+    public Task<ApiFactory> StartHostAsync(
+        Dictionary<string, string?>? overrides = null,
+        Action<IServiceCollection>? configureServices = null,
+        string environment = "Production")
+    {
+        var settings = LlmSettings;
+        foreach (var (key, value) in overrides ?? [])
+        {
+            settings[key] = value;
+        }
+
+        return _api.CreateFactory(settings, services =>
+        {
+            InterceptGemini(services);
+            configureServices?.Invoke(services);
+        }, environment).StartAsync();
+    }
 
     // ================= DATA =================
 
@@ -76,9 +99,12 @@ public sealed class TenancyFixture : IAsyncLifetime
         return key;
     }
 
-    public async Task<Caller> AddUserAsync(string tenantId, string role = Roles.User)
+    public async Task<Caller> AddUserAsync(
+        string tenantId, string role = Roles.User, string[]? extra = null, string[]? revoked = null)
     {
         var user = ApiFixture.NewUser(tenantId, role);
+        user.ExtraPermissions = [.. extra ?? []];
+        user.RevokedPermissions = [.. revoked ?? []];
         await Database.Users.InsertOneAsync(user);
         return CallerFor(user);
     }
@@ -102,6 +128,9 @@ public sealed class TenancyFixture : IAsyncLifetime
 
     public Task<ApiResult> PostAsync(Caller caller, string path, object? body = null) =>
         SendAsync(caller, HttpMethod.Post, path, body ?? new { });
+
+    public Task<ApiResult> PutAsync(Caller caller, string path, object body) =>
+        SendAsync(caller, HttpMethod.Put, path, body);
 
     public Task<ApiResult> DeleteAsync(Caller caller, string path) => SendAsync(caller, HttpMethod.Delete, path);
 

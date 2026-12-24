@@ -15,7 +15,13 @@ public class TenantUserRulesTests(ApiFixture api)
     private TenantRepository Tenants => api.Factory.Get<TenantRepository>();
 
     private Task<UpdateUserResult> UpdateAsync(AppUser user, string actorId, string role, bool isActive) =>
-        Users.UpdateTenantUserAsync(user.TenantId!, user.Id, actorId, user.DisplayName, role, isActive, default);
+        UpdateAsync(user.TenantId!, user.Id, actorId, user.DisplayName, role, isActive);
+
+    /// <summary>The actor has every right, so only the rules under test can refuse.</summary>
+    private async Task<UpdateUserResult> UpdateAsync(
+        string tenantId, string userId, string actorId, string displayName, string role, bool isActive) =>
+        (await Users.UpdateTenantUserAsync(tenantId, userId, new UserActor(actorId, Permissions.All),
+            new TenantUserChange(displayName, role, isActive), default)).Result;
 
     private Task<long> CountActiveAsync(string tenantId) =>
         api.Database.Users.CountDocumentsAsync(u => u.TenantId == tenantId && u.IsActive);
@@ -158,8 +164,8 @@ public class TenantUserRulesTests(ApiFixture api)
 
         Assert.Equal(UpdateUserResult.SelfChange, await UpdateAsync(self, self.Id, Roles.Manager, false));
         Assert.Equal(UpdateUserResult.SelfChange, await UpdateAsync(self, self.Id, Roles.User, true));
-        Assert.Equal(UpdateUserResult.Ok, await Users.UpdateTenantUserAsync(
-            tenant.Id, self.Id, self.Id, "Renamed", Roles.Manager, true, default));
+        Assert.Equal(UpdateUserResult.Ok, await UpdateAsync(
+            tenant.Id, self.Id, self.Id, "Renamed", Roles.Manager, true));
 
         var stored = await api.GetUserAsync(self.Id);
         Assert.Equal("Renamed", stored.DisplayName);
@@ -174,10 +180,10 @@ public class TenantUserRulesTests(ApiFixture api)
         var tenant = await api.CreateTenantAsync();
         var user = await AddAsync((await api.CreateTenantAsync()).Id);
 
-        Assert.Equal(UpdateUserResult.NotFound, await Users.UpdateTenantUserAsync(
-            tenant.Id, user.Id, "actor", "Hijacked", Roles.User, false, default));
-        Assert.Equal(UpdateUserResult.NotFound, await Users.UpdateTenantUserAsync(
-            "no-such-tenant", user.Id, "actor", "Hijacked", Roles.User, false, default));
+        Assert.Equal(UpdateUserResult.NotFound, await UpdateAsync(
+            tenant.Id, user.Id, "actor", "Hijacked", Roles.User, false));
+        Assert.Equal(UpdateUserResult.NotFound, await UpdateAsync(
+            "no-such-tenant", user.Id, "actor", "Hijacked", Roles.User, false));
 
         var stored = await api.GetUserAsync(user.Id);
         Assert.Equal(user.DisplayName, stored.DisplayName);

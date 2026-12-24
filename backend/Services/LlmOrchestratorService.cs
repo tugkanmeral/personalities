@@ -13,6 +13,9 @@ public class LlmOrchestratorService
     public const int SlidingWindowSize = 8;
     public const int AutoCompactThreshold = 12;
 
+    /// <summary>What callers without system:llm-config are told; the details are only logged.</summary>
+    private const string GenericError = "The AI service could not answer. Please try again.";
+
     private readonly HttpClient _httpClient;
     private readonly LlmSettings _settings;
     private readonly ILogger<LlmOrchestratorService> _logger;
@@ -31,9 +34,9 @@ public class LlmOrchestratorService
         _logger = logger;
 
         var basePath = env?.ContentRootPath ?? Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "backend");
-        _arenaPromptTemplatePath = Path.Combine(basePath, "Prompts", "arena-user-prompt-template.md");
-        _chatTurnPromptTemplatePath = Path.Combine(basePath, "Prompts", "chat-turn-prompt-template.md");
-        _chatSummaryPromptTemplatePath = Path.Combine(basePath, "Prompts", "chat-summary-prompt-template.md");
+        _arenaPromptTemplatePath = PromptTemplates.PathOf(basePath, PromptTemplates.ArenaUser);
+        _chatTurnPromptTemplatePath = PromptTemplates.PathOf(basePath, PromptTemplates.ChatTurn);
+        _chatSummaryPromptTemplatePath = PromptTemplates.PathOf(basePath, PromptTemplates.ChatSummary);
     }
 
     public async Task<List<string>> GetLocalOllamaModelsAsync()
@@ -66,15 +69,16 @@ public class LlmOrchestratorService
 
     public async Task<ArenaAskResponse> AskArenaAsync(
         List<PersonaCharacter> personas,
-        ArenaAskRequest request)
+        ArenaAskRequest request,
+        LlmCallOptions options)
     {
-        var tasks = personas.Select(p => AskSinglePersonaAsync(p, request));
+        var tasks = personas.Select(p => AskSinglePersonaAsync(p, request, options));
         var results = await Task.WhenAll(tasks);
 
         return new ArenaAskResponse
         {
             Question = request.Question,
-            Options = request.Options,
+            Options = request.Options ?? [],
             Results = results.ToList(),
             CreatedAtUtc = DateTime.UtcNow
         };
@@ -82,11 +86,11 @@ public class LlmOrchestratorService
 
     public async Task<PersonaAnswerResult> AskSinglePersonaAsync(
         PersonaCharacter persona,
-        ArenaAskRequest request)
+        ArenaAskRequest request,
+        LlmCallOptions options)
     {
         var sw = Stopwatch.StartNew();
-        var (provider, model, apiKey, autoSwitchNote) = ResolveProviderAndModel(
-            request.Provider, request.Model, request.ApiKeyOverride);
+        var (provider, model, apiKey, autoSwitchNote) = ResolveProviderAndModel(options);
 
         var userPrompt = BuildSemanticUserPrompt(request.Question, request.Options);
 
@@ -121,16 +125,18 @@ public class LlmOrchestratorService
                 PersonaName = persona.Name,
                 AvatarEmoji = persona.AvatarEmoji,
                 SummaryTagline = persona.SummaryTagline,
-                Answer = $"[LLM Connection Error: Could not generate a response. Please verify that the {provider} service is running and the model name is valid.]",
+                Answer = options.ExposeDiagnostics
+                    ? $"[LLM Connection Error: Could not generate a response. Please verify that the {provider} service is running and the model name is valid.]"
+                    : "[LLM Connection Error: Could not generate a response. Please try again.]",
                 PreferenceRanking = new List<string>(),
                 InnerMonologue = string.Empty,
                 TriggeredFactors = new List<string>(),
-                ProviderUsed = provider,
-                ModelUsed = model,
+                ProviderUsed = options.ExposeDiagnostics ? provider : string.Empty,
+                ModelUsed = options.ExposeDiagnostics ? model : string.Empty,
                 DurationMs = sw.ElapsedMilliseconds,
                 IsFallbackSimulation = false,
                 HasError = true,
-                WarningMessage = $"{provider} Error: {ex.Message}"
+                WarningMessage = options.ExposeDiagnostics ? $"{provider} Error: {ex.Message}" : GenericError
             };
         }
     }
@@ -141,11 +147,11 @@ public class LlmOrchestratorService
         ChatSession session,
         List<PersonaCharacter> sessionPersonas,
         SendChatMessageRequest request,
+        LlmCallOptions options,
         Func<string, PersonaMemoryFact, Task<PersonaMemoryFact?>> onNewMemoryFactAsync,
         IReadOnlyDictionary<string, List<ChatSession>>? recentOtherSessionsByPersona = null)
     {
-        var (provider, model, apiKey, autoSwitchNote) = ResolveProviderAndModel(
-            request.Provider, request.Model, request.ApiKeyOverride);
+        var (provider, model, apiKey, autoSwitchNote) = ResolveProviderAndModel(options);
 
         ChatMessage? explicitReplyTarget = null;
         if (!string.IsNullOrWhiteSpace(request.ReplyToMessageId))
@@ -345,9 +351,11 @@ public class LlmOrchestratorService
                     PersonaId = speaker.Id,
                     PersonaName = speaker.Name,
                     AvatarEmoji = speaker.AvatarEmoji,
-                    Provider = provider,
-                    Model = model,
-                    ErrorMessage = FormatCleanLlmError(provider, model, ex.Message)
+                    Provider = options.ExposeDiagnostics ? provider : string.Empty,
+                    Model = options.ExposeDiagnostics ? model : string.Empty,
+                    ErrorMessage = options.ExposeDiagnostics
+                        ? FormatCleanLlmError(provider, model, ex.Message)
+                        : GenericError
                 });
             }
         }
@@ -399,12 +407,7 @@ public class LlmOrchestratorService
         var unsummarizedCount = session.Messages.Count - session.SummarizedUpToIndex;
         if (unsummarizedCount > AutoCompactThreshold)
         {
-            await CompactChatSessionAsync(
-                session,
-                sessionPersonas,
-                request.Provider,
-                request.Model,
-                request.ApiKeyOverride);
+            await CompactChatSessionAsync(session, sessionPersonas, options);
         }
         else
         {
@@ -466,9 +469,7 @@ public class LlmOrchestratorService
     public async Task<ChatSession> CompactChatSessionAsync(
         ChatSession session,
         List<PersonaCharacter> sessionPersonas,
-        string? providerOverride = null,
-        string? modelOverride = null,
-        string? apiKeyOverride = null)
+        LlmCallOptions options)
     {
         var total = session.Messages.Count;
         // Keep the most recent 4 messages in the active window when compacting manually, or SlidingWindowSize when auto-compacting
@@ -494,7 +495,7 @@ public class LlmOrchestratorService
             return session;
         }
 
-        var (provider, model, apiKey, _) = ResolveProviderAndModel(providerOverride, modelOverride, apiKeyOverride);
+        var (provider, model, apiKey, _) = ResolveProviderAndModel(options);
 
         var turnsSb = new StringBuilder();
         foreach (var msg in messagesToCompact)
@@ -507,19 +508,10 @@ public class LlmOrchestratorService
             ? "(No prior summary — this is the beginning of the conversation.)"
             : session.RollingSummary;
 
-        string summaryPrompt;
-        if (File.Exists(_chatSummaryPromptTemplatePath))
-        {
-            var template = await File.ReadAllTextAsync(_chatSummaryPromptTemplatePath);
-            summaryPrompt = template
-                .Replace("{{EXISTING_SUMMARY}}", existingSummary)
-                .Replace("{{MESSAGES_TO_COMPACT}}", turnsSb.ToString().Trim())
-                .Trim();
-        }
-        else
-        {
-            summaryPrompt = $"Existing Summary:\n{existingSummary}\n\nNew Turns:\n{turnsSb}";
-        }
+        var summaryPrompt = (await File.ReadAllTextAsync(_chatSummaryPromptTemplatePath))
+            .Replace("{{EXISTING_SUMMARY}}", existingSummary)
+            .Replace("{{MESSAGES_TO_COMPACT}}", turnsSb.ToString().Trim())
+            .Trim();
 
         try
         {
@@ -717,24 +709,18 @@ public class LlmOrchestratorService
             latestBlock = $"[Target Message from {latestSender} — Reply directly to {latestSender}]: \"{latestMsg.Content}\"";
         }
 
-        if (File.Exists(_chatTurnPromptTemplatePath))
-        {
-            var template = File.ReadAllText(_chatTurnPromptTemplatePath);
-            return template
-                .Replace("{{PERSONA_NAME}}", speaker.Name)
-                .Replace("{{ROOM_MODE_CONTEXT}}", roomModeLabel)
-                .Replace("{{ROOM_MODE_LABEL}}", roomModeLabel)
-                .Replace("{{PARTICIPANTS_LIST}}", participantsList)
-                .Replace("{{CONFIDENTIAL_MEMORIES_BLOCK}}", confidentialSb.ToString().TrimEnd())
-                .Replace("{{GENERAL_MEMORIES_BLOCK}}", generalSb.ToString().TrimEnd())
-                .Replace("{{CROSS_SESSION_CONTEXT_BLOCK}}", crossSessionContextBlock)
-                .Replace("{{SESSION_SUMMARY_BLOCK}}", summaryBlock)
-                .Replace("{{RECENT_MESSAGES_BLOCK}}", recentSb.ToString().TrimEnd())
-                .Replace("{{LATEST_USER_MESSAGE}}", latestBlock)
-                .Trim();
-        }
-
-        return $"{roomModeLabel}\n{crossSessionContextBlock}\n{recentSb}\n{latestBlock}";
+        return File.ReadAllText(_chatTurnPromptTemplatePath)
+            .Replace("{{PERSONA_NAME}}", speaker.Name)
+            .Replace("{{ROOM_MODE_CONTEXT}}", roomModeLabel)
+            .Replace("{{ROOM_MODE_LABEL}}", roomModeLabel)
+            .Replace("{{PARTICIPANTS_LIST}}", participantsList)
+            .Replace("{{CONFIDENTIAL_MEMORIES_BLOCK}}", confidentialSb.ToString().TrimEnd())
+            .Replace("{{GENERAL_MEMORIES_BLOCK}}", generalSb.ToString().TrimEnd())
+            .Replace("{{CROSS_SESSION_CONTEXT_BLOCK}}", crossSessionContextBlock)
+            .Replace("{{SESSION_SUMMARY_BLOCK}}", summaryBlock)
+            .Replace("{{RECENT_MESSAGES_BLOCK}}", recentSb.ToString().TrimEnd())
+            .Replace("{{LATEST_USER_MESSAGE}}", latestBlock)
+            .Trim();
     }
 
     private static string BuildRoomProvenanceLabel(ChatSession session, string forPersonaId)
@@ -848,26 +834,26 @@ public class LlmOrchestratorService
         return clean.Length > maxLen ? clean[..maxLen] + "..." : clean;
     }
 
+    /// <summary>AutoSwitchNote is set only for callers who may see diagnostics: it reveals a missing key.</summary>
     private (string Provider, string Model, string ApiKey, string? AutoSwitchNote) ResolveProviderAndModel(
-        string? requestedProvider,
-        string? requestedModel,
-        string? apiKeyOverride)
+        LlmCallOptions options)
     {
-        var provider = string.IsNullOrWhiteSpace(requestedProvider)
+        var requestedModel = options.Model;
+        var provider = string.IsNullOrWhiteSpace(options.Provider)
             ? _settings.DefaultProvider
-            : requestedProvider.Trim();
+            : options.Provider.Trim();
 
-        var apiKey = !string.IsNullOrWhiteSpace(apiKeyOverride)
-            ? apiKeyOverride.Trim()
-            : (!string.IsNullOrWhiteSpace(_settings.Gemini.ApiKey)
-                ? _settings.Gemini.ApiKey.Trim()
-                : Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? "");
+        var apiKey = string.IsNullOrWhiteSpace(options.ApiKey)
+            ? _settings.Gemini.ApiKey.Trim()
+            : options.ApiKey.Trim();
 
         string? autoSwitchNote = null;
         if (provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(apiKey))
         {
             provider = "Ollama";
-            autoSwitchNote = "Gemini API key is not configured; request was automatically routed to the local Ollama LLM engine.";
+            autoSwitchNote = options.ExposeDiagnostics
+                ? "Gemini API key is not configured; request was automatically routed to the local Ollama LLM engine."
+                : null;
         }
 
         string model;
@@ -1133,16 +1119,10 @@ public class LlmOrchestratorService
             optionsSb.AppendLine("Rank these options from your most preferred to least preferred in `preferenceRanking` and explain why based on your identity.");
         }
 
-        if (File.Exists(_arenaPromptTemplatePath))
-        {
-            var template = File.ReadAllText(_arenaPromptTemplatePath);
-            return template
-                .Replace("{{QUESTION}}", question)
-                .Replace("{{OPTIONS_BLOCK}}", optionsSb.ToString())
-                .Trim();
-        }
-
-        return $"QUESTION: \"{question}\"\n{optionsSb}";
+        return File.ReadAllText(_arenaPromptTemplatePath)
+            .Replace("{{QUESTION}}", question)
+            .Replace("{{OPTIONS_BLOCK}}", optionsSb.ToString())
+            .Trim();
     }
 
     private static string BuildGeminiEndpointUrl(string model, string apiKey, bool useVertexEndpoint = false)

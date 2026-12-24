@@ -56,6 +56,8 @@ public sealed class CommandRecorder
     public PersonaRepository Personas { get; }
     public PersonaMemoryRepository Memories { get; }
     public ChatRepository Chats { get; }
+    public TenantRepository Tenants { get; }
+    public AuthRepository Users { get; }
 
     public CommandRecorder(TestDatabase database, PersonaCompilerService compiler)
     {
@@ -77,8 +79,9 @@ public sealed class CommandRecorder
         MongoSwitch.Use(context, Db);
         Memories = new PersonaMemoryRepository(context, options);
         Chats = new ChatRepository(context, options);
-        Personas = new PersonaRepository(
-            context, options, compiler, new TenantRepository(context, options, TimeProvider.System), Memories);
+        Tenants = new TenantRepository(context, options, TimeProvider.System);
+        Users = new AuthRepository(context, Tenants, options, TimeProvider.System);
+        Personas = new PersonaRepository(context, options, compiler, Tenants, Memories);
     }
 
     public async Task<IReadOnlyList<BsonDocument>> RecordAsync(Func<Task> action)

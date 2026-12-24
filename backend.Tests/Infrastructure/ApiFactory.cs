@@ -54,6 +54,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             ["AuthRateLimitSettings:RefreshPermitPerMinute"] = "100000",
             // No test may reach a real LLM
             ["LlmSettings:Gemini:ApiKey"] = "",
+            ["GEMINI_API_KEY"] = "",
             ["LlmSettings:Ollama:BaseUrl"] = "http://127.0.0.1:1"
         };
         foreach (var (key, value) in overrides ?? new Dictionary<string, string?>())

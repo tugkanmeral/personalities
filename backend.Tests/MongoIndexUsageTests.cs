@@ -30,6 +30,8 @@ public class MongoIndexUsageTests : IClassFixture<MongoIndexUsageTests.SampleDat
     private const string ChatTenantIndex = "ix_chatSessions_tenantId_updatedAtUtc_desc";
     private const string ArenaTenantIndex = "ix_arenaSessions_tenantId_createdAtUtc_desc";
     private const string ArenaOwnerIndex = "ix_arenaSessions_tenantId_ownerUserId_createdAtUtc_desc";
+    private const string UsersCreatedIndex = "ix_users_tenantId_createdAtUtc_desc";
+    private const string UsersRoleIndex = "ix_users_tenantId_role";
     private const string IdIndex = "_id_";
 
     private const string Tenant = "explain-tenant-1";
@@ -204,7 +206,20 @@ public class MongoIndexUsageTests : IClassFixture<MongoIndexUsageTests.SampleDat
             // For _id plus tenant and owner the planner may prefer an owner index, which is just as bounded
             [ChatOwnerIndex, ChatOwnerParticipantIndex, ChatTenantIndex]),
         ["chats: token rows"] = (() => _chats.GetTokenRowsAsync(Tenant, default), [ChatTenantIndex]),
-        ["arena: count"] = (() => _chats.CountArenaSessionsAsync(Tenant, default), [ArenaTenantIndex, ArenaOwnerIndex])
+        ["arena: count"] = (() => _chats.CountArenaSessionsAsync(Tenant, default), [ArenaTenantIndex, ArenaOwnerIndex]),
+        ["tenants: list"] = (() => _recorder.Tenants.ListAsync(default), ["ix_tenants_createdAtUtc_desc"]),
+        ["users: list"] = (() => _recorder.Users.ListTenantUsersAsync(Tenant, default), [UsersCreatedIndex]),
+        ["users: one of the tenant"] = (() => _recorder.Users.GetTenantUserAsync(Tenant, Owner, default),
+            [UsersCreatedIndex, UsersRoleIndex]),
+        ["users: active per tenant"] = (
+            () => _recorder.Users.CountActiveUsersAsync([Tenant, "explain-tenant-2"], default), [UsersCreatedIndex, UsersRoleIndex]),
+        ["packages: list"] = (() => _recorder.Tenants.ListPackagesAsync(publishedOnly: false, default),
+            ["ix_personaPackages_updatedAtUtc_desc"]),
+        ["packages: published among keys"] = (() => _recorder.Tenants.ListPublishedAsync([Label, "explain-label-2"], default),
+            ["ix_personaPackages_isPublished_updatedAtUtc_desc"]),
+        ["packages: existing keys"] = (() => _recorder.Tenants.CountExistingAsync([Label, "none"], default), []),
+        ["packages: persona counts"] = (() => _recorder.Tenants.CountPersonasAsync([Label, "explain-label-2"], default),
+            [PersonasScopeLabelsIndex])
     };
 
     public static TheoryData<string> CallNames =>
@@ -214,7 +229,9 @@ public class MongoIndexUsageTests : IClassFixture<MongoIndexUsageTests.SampleDat
         "personas: by ids", "personas: create within the limit", "personas: update", "personas: delete",
         "memories: learn, repeat and trim", "memories: delete", "memories: delete for a persona",
         "chats: list", "chats: list by persona", "chats: recent others", "chats: load, page, save and delete",
-        "chats: token rows", "arena: count"
+        "chats: token rows", "arena: count", "tenants: list", "users: list", "users: one of the tenant",
+        "users: active per tenant", "packages: list", "packages: published among keys", "packages: existing keys",
+        "packages: persona counts"
     ];
 
     [Theory]
@@ -316,7 +333,9 @@ public class MongoIndexUsageTests : IClassFixture<MongoIndexUsageTests.SampleDat
             Assert.True(filter.Contains("_id") || filter.Contains("TenantId") || filter.GetValue("Scope", "") == "global",
                 $"Reads personas of all tenants: {filter}");
         }
-        else if (collection == _settings.PersonaMemoriesCollectionName || collection == _settings.ArenaHistoryCollectionName)
+        else if (collection == _settings.PersonaMemoriesCollectionName ||
+                 collection == _settings.ArenaHistoryCollectionName ||
+                 collection == _settings.UsersCollectionName)
         {
             Assert.Contains("TenantId", filter.Names);
         }

@@ -6,7 +6,7 @@ namespace Personalities.Api.Services;
 /// <summary>Keeps persona labels in kebab-case, so a label can equal a persona package key.</summary>
 public static class PersonaLabels
 {
-    private const int MaxLength = 64;
+    public const int MaxLength = 64;
 
     public static List<string> Normalize(IEnumerable<string?>? labels) =>
         (labels ?? Enumerable.Empty<string?>())
@@ -14,6 +14,9 @@ public static class PersonaLabels
             .OfType<string>()
             .Distinct(StringComparer.Ordinal)
             .ToList();
+
+    /// <summary>True for a kebab-case key that is stored exactly as it is written.</summary>
+    public static bool IsKey(string? value) => value != null && ToKey(value) == value;
 
     /// <summary>"Türkiye / İstanbul" becomes "turkiye-istanbul"; null when nothing usable is left.</summary>
     public static string? ToKey(string? label)

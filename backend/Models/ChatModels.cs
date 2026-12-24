@@ -178,6 +178,7 @@ public class CreateChatSessionRequest
     public string? Title { get; set; }
 }
 
+/// <summary>Provider, Model and ApiKeyOverride count only for callers with system:llm-config (see LlmCallOptions).</summary>
 public class SendChatMessageRequest
 {
     /// <summary>
@@ -202,6 +203,7 @@ public class SendChatMessageRequest
     public string? ApiKeyOverride { get; set; }
 }
 
+/// <summary>Provider, Model and ApiKeyOverride count only for callers with system:llm-config (see LlmCallOptions).</summary>
 public class CompactChatSessionRequest
 {
     public string? Provider { get; set; }

@@ -46,6 +46,10 @@ public static class Permissions
     // The manager set is every permission that is not god-only.
     public static readonly IReadOnlySet<string> All = GodOnly.Union(ManagerPermissions).ToHashSet();
 
+    /// <summary>True for permissions that a user of a tenant can be given or denied individually.</summary>
+    public static bool IsGrantable(string? permission) =>
+        permission != null && All.Contains(permission) && !GodOnly.Contains(permission);
+
     /// <summary>Effective permissions of a user, sorted. Unknown roles get none; unknown strings are dropped.</summary>
     public static IReadOnlyList<string> Resolve(string role, IEnumerable<string>? extra, IEnumerable<string>? revoked)
     {
@@ -66,7 +70,7 @@ public static class Permissions
         }
 
         return rolePermissions
-            .Union((extra ?? []).Where(p => All.Contains(p) && !GodOnly.Contains(p)))
+            .Union((extra ?? []).Where(IsGrantable))
             .Except(revoked ?? [])
             .Order(StringComparer.Ordinal)
             .ToList();

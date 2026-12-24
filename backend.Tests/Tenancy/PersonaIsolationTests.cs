@@ -46,15 +46,33 @@ public class PersonaIsolationTests
 
         var manager = await _app.AddUserAsync(b, Roles.Manager);
         var visible = await _app.AddPersonaAsync(manager, "Visible", "shared-label");
-        foreach (var caller in new[] { manager.In(a), await _app.AddUserAsync(b), _app.God.In(b), _app.God })
+        var user = await _app.AddUserAsync(b);
+        foreach (var caller in new[] { manager.In(a), user, _app.God.In(b), _app.God })
         {
             // God's own persona in the platform view, B's in B
             var companion = caller == _app.God ? await _app.AddGlobalPersonaAsync() : visible;
             foreach (var request in new Func<string, Task<ApiResult>>[]
                      {
-                         id => _app.GetAsync(caller, $"/api/personas/{id}"),
                          id => _app.DeleteAsync(caller, $"/api/personas/{id}"),
-                         id => _app.PostAsync(caller, "/api/personas", new { id, name = "Stolen" }),
+                         id => _app.PostAsync(caller, "/api/personas", new { id, name = "Stolen" })
+                     })
+            {
+                var result = await request(foreign);
+                if (caller == user) // refused by the route's permission, whatever the id
+                {
+                    ApiAssert.Error(result, HttpStatusCode.Forbidden, "forbidden");
+                }
+                else
+                {
+                    ApiAssert.Error(result, HttpStatusCode.NotFound, "persona_not_found");
+                }
+
+                Assert.Equal((await request(missing)).Body, result.Body);
+            }
+
+            foreach (var request in new Func<string, Task<ApiResult>>[]
+                     {
+                         id => _app.GetAsync(caller, $"/api/personas/{id}"),
                          id => _app.DeleteAsync(caller, $"/api/personas/{id}/memories/some-fact"),
                          id => _app.PostAsync(caller, "/api/arena/ask", new { personaIds = new[] { companion, id }, question = "?" }),
                          id => _app.PostAsync(caller, "/api/chat/sessions", new { personaIds = new[] { companion, id } })
@@ -162,7 +180,7 @@ public class PersonaIsolationTests
         var active = await _app.AddPackageAsync();
         var (foreign, hidden) = (await _app.AddPackageAsync(), await _app.AddPackageAsync(published: false));
         var persona = await _app.AddGlobalPersonaAsync(active, foreign, hidden, "internal-note");
-        var user = await _app.AddUserAsync(await _app.AddTenantAsync([active, hidden]));
+        var user = await _app.AddUserAsync(await _app.AddTenantAsync([active, hidden]), Roles.Manager);
 
         Assert.Equal([active], (await _app.ReadAsync(user, $"/api/personas/{persona}")).Texts("labels"));
         foreach (var path in new[] { "/api/personas", "/api/dashboard/demographics" })
@@ -269,9 +287,9 @@ public class PersonaIsolationTests
             var update = await _app.PostAsync(caller, "/api/personas", new { id = persona, name = "Changed", labels });
             if (readOnly)
             {
-                ApiAssert.Error(update, HttpStatusCode.Forbidden, "persona_read_only");
-                ApiAssert.Error(await _app.DeleteAsync(caller, $"/api/personas/{persona}"),
-                    HttpStatusCode.Forbidden, "persona_read_only");
+                var code = caller == user ? "forbidden" : "persona_read_only"; // users lack personas:write altogether
+                ApiAssert.Error(update, HttpStatusCode.Forbidden, code);
+                ApiAssert.Error(await _app.DeleteAsync(caller, $"/api/personas/{persona}"), HttpStatusCode.Forbidden, code);
             }
             else
             {
@@ -280,7 +298,7 @@ public class PersonaIsolationTests
         }
 
         ApiAssert.Error(await _app.PostAsync(user, "/api/personas", new { name = "New" }),
-            HttpStatusCode.Forbidden, "persona_read_only");
+            HttpStatusCode.Forbidden, "forbidden");
         foreach (var (caller, persona) in new[] { (manager, own), (_app.God, global) })
         {
             Assert.Equal(HttpStatusCode.NoContent, (await _app.DeleteAsync(caller, $"/api/personas/{persona}")).Status);

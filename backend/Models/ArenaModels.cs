@@ -4,6 +4,7 @@ using MongoDB.Bson.Serialization.Attributes;
 
 namespace Personalities.Api.Models;
 
+/// <summary>Provider, Model and ApiKeyOverride count only for callers with system:llm-config (see LlmCallOptions).</summary>
 public class ArenaAskRequest
 {
     public List<string> PersonaIds { get; set; } = new();

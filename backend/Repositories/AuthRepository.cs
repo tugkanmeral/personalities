@@ -21,8 +21,17 @@ public enum UpdateUserResult
     NotFound,
     LastManager,
     SelfChange,
+    InsufficientRights,
     UserLimitReached
 }
+
+/// <summary>The new values of a user; null permission lists stay as they are.</summary>
+public sealed record TenantUserChange(
+    string DisplayName,
+    string Role,
+    bool IsActive,
+    IReadOnlyList<string>? ExtraPermissions = null,
+    IReadOnlyList<string>? RevokedPermissions = null);
 
 /// <summary>
 /// Users and refresh tokens. This class never touches the session cache: after a successful user change the
@@ -68,6 +77,34 @@ public class AuthRepository
         // Uses built-in _id_ unique index
         var users = await UsersAsync(ct);
         return await users.Find(x => x.Id == id).FirstOrDefaultAsync(ct);
+    }
+
+    /// <summary>All users of the tenant, newest first. God accounts belong to no tenant, so they never appear.</summary>
+    public async Task<List<AppUser>> ListTenantUsersAsync(string tenantId, CancellationToken ct)
+    {
+        // Uses ix_users_tenantId_createdAtUtc_desc
+        var users = await UsersAsync(ct);
+        return await users.Find(x => x.TenantId == tenantId).SortByDescending(x => x.CreatedAtUtc).ToListAsync(ct);
+    }
+
+    public async Task<AppUser?> GetTenantUserAsync(string tenantId, string userId, CancellationToken ct)
+    {
+        // Uses built-in _id_ unique index
+        var users = await UsersAsync(ct);
+        return await users.Find(x => x.Id == userId && x.TenantId == tenantId).FirstOrDefaultAsync(ct);
+    }
+
+    /// <summary>Active users per tenant; tenants without any are missing.</summary>
+    public async Task<Dictionary<string, int>> CountActiveUsersAsync(
+        IReadOnlyCollection<string> tenantIds, CancellationToken ct)
+    {
+        // Uses the TenantId prefix of an ix_users_tenantId_* index
+        var users = await UsersAsync(ct);
+        var counts = await users.Aggregate()
+            .Match(x => tenantIds.Contains(x.TenantId!) && x.IsActive)
+            .Group(x => x.TenantId!, g => new { TenantId = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        return counts.ToDictionary(x => x.TenantId, x => x.Count);
     }
 
     /// <summary>Stores the login time and, when given, a rehashed password unless it changed meanwhile.</summary>
@@ -142,78 +179,102 @@ public class AuthRepository
     }
 
     /// <summary>
-    /// Updates a user of the tenant. A role or activation change rotates the security stamp and revokes the
-    /// user's refresh tokens; the caller must still invalidate the session cache.
+    /// Updates a user of the tenant and returns the stored result. A role, permission or activation change rotates
+    /// the security stamp and revokes the user's refresh tokens; the caller must still invalidate the session cache.
     /// </summary>
-    public async Task<UpdateUserResult> UpdateTenantUserAsync(
+    public Task<(UpdateUserResult Result, AppUser? User)> UpdateTenantUserAsync(
+        string tenantId, string userId, UserActor actor, TenantUserChange change, CancellationToken ct)
+    {
+        RequireTenantRole(change.Role);
+        return ChangeTenantUserAsync(tenantId, userId, actor, _ => change, ct);
+    }
+
+    /// <summary>Like UpdateTenantUserAsync with IsActive = false; does nothing if the user is inactive already.</summary>
+    public async Task<UpdateUserResult> DeactivateTenantUserAsync(
+        string tenantId, string userId, UserActor actor, CancellationToken ct) =>
+        (await ChangeTenantUserAsync(tenantId, userId, actor,
+            user => new TenantUserChange(user.DisplayName, user.Role, IsActive: false), ct)).Result;
+
+    private async Task<(UpdateUserResult Result, AppUser? User)> ChangeTenantUserAsync(
         string tenantId,
         string userId,
-        string actorId,
-        string displayName,
-        string role,
-        bool isActive,
+        UserActor actor,
+        Func<AppUser, TenantUserChange> getChange,
         CancellationToken ct)
     {
-        RequireTenantRole(role);
-
         await using var userLock = await _tenants.AcquireUserLockAsync(tenantId, ct);
-        if (userLock == null)
+        if (userLock == null || await GetTenantUserAsync(tenantId, userId, ct) is not { } user)
         {
-            return UpdateUserResult.NotFound;
+            return (UpdateUserResult.NotFound, null);
         }
 
-        // Uses built-in _id_ unique index
+        var change = getChange(user);
+        var extra = change.ExtraPermissions ?? user.ExtraPermissions;
+        var revoked = change.RevokedPermissions ?? user.RevokedPermissions;
+        var accessChanged = user.Role != change.Role || user.IsActive != change.IsActive ||
+                            !extra.ToHashSet().SetEquals(user.ExtraPermissions) ||
+                            !revoked.ToHashSet().SetEquals(user.RevokedPermissions);
+        if (accessChanged && userId == actor.UserId)
+        {
+            return (UpdateUserResult.SelfChange, null);
+        }
+
+        if (!actor.Covers(user) || !actor.Covers(change.Role, extra, revoked))
+        {
+            return (UpdateUserResult.InsufficientRights, null);
+        }
+
+        if (!accessChanged && user.DisplayName == change.DisplayName)
+        {
+            return (UpdateUserResult.Ok, user);
+        }
+
+        // Uses ix_users_tenantId_role
         var users = await UsersAsync(ct);
-        var user = await users.Find(x => x.Id == userId && x.TenantId == tenantId).FirstOrDefaultAsync(ct);
-        if (user == null)
-        {
-            return UpdateUserResult.NotFound;
-        }
-
-        var accessChanged = user.Role != role || user.IsActive != isActive;
-        if (accessChanged && userId == actorId)
-        {
-            return UpdateUserResult.SelfChange;
-        }
-
         var wasActiveManager = user.IsActive && user.Role == Roles.Manager;
-        var staysActiveManager = isActive && role == Roles.Manager;
+        var staysActiveManager = change.IsActive && change.Role == Roles.Manager;
         if (wasActiveManager && !staysActiveManager)
         {
-            // Uses ix_users_tenantId_role
             var activeManagers = await users.CountDocumentsAsync(
                 x => x.TenantId == tenantId && x.Role == Roles.Manager && x.IsActive,
                 new CountOptions { Limit = 2 },
                 ct);
             if (activeManagers < 2)
             {
-                return UpdateUserResult.LastManager;
+                return (UpdateUserResult.LastManager, null);
             }
         }
 
-        if (!user.IsActive && isActive && await IsUserLimitReachedAsync(tenantId, ct))
+        if (!user.IsActive && change.IsActive && await IsUserLimitReachedAsync(tenantId, ct))
         {
-            return UpdateUserResult.UserLimitReached;
+            return (UpdateUserResult.UserLimitReached, null);
         }
 
         var update = Builders<AppUser>.Update
-            .Set(x => x.DisplayName, displayName)
+            .Set(x => x.DisplayName, change.DisplayName)
             .Set(x => x.UpdatedAtUtc, UtcNow);
         if (accessChanged)
         {
             update = update
-                .Set(x => x.Role, role)
-                .Set(x => x.IsActive, isActive)
+                .Set(x => x.Role, change.Role)
+                .Set(x => x.IsActive, change.IsActive)
+                .Set(x => x.ExtraPermissions, extra.ToList())
+                .Set(x => x.RevokedPermissions, revoked.ToList())
                 .Set(x => x.SecurityStamp, NewStamp());
         }
 
-        await users.UpdateOneAsync(x => x.Id == userId, update, cancellationToken: ct);
+        // Uses built-in _id_ unique index
+        var updated = await users.FindOneAndUpdateAsync<AppUser>(
+            x => x.Id == userId,
+            update,
+            new FindOneAndUpdateOptions<AppUser> { ReturnDocument = ReturnDocument.After },
+            ct);
         if (accessChanged)
         {
             await RevokeAllForUserAsync(userId, CancellationToken.None);
         }
 
-        return UpdateUserResult.Ok;
+        return (UpdateUserResult.Ok, updated);
     }
 
     private async Task<bool> IsUserLimitReachedAsync(string tenantId, CancellationToken ct)

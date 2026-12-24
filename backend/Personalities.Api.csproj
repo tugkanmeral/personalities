@@ -14,4 +14,9 @@
     <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The Web SDK copies *.json on its own, but not *.md. -->
+    <None Update="Prompts\**\*.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

@@ -58,6 +58,17 @@ public static class ConfigPlaceholders
         value.Trim().StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase) ||
         value.Contains("CHANGE_ME", StringComparison.OrdinalIgnoreCase) ||
         value.Contains("PLACEHOLDER", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The configured value, else the environment variable, else empty. Placeholders count as unset.</summary>
+    public static string ValueOrFallback(string value, string? fallback)
+    {
+        if (!IsUnset(value))
+        {
+            return value;
+        }
+
+        return IsUnset(fallback) ? string.Empty : fallback!;
+    }
 }
 
 public class LlmSettings
@@ -69,8 +80,11 @@ public class LlmSettings
 
 public class GeminiSettings
 {
+    /// <summary>
+    /// Empty when no usable key is configured. The GEMINI_API_KEY environment variable is used when this is unset.
+    /// </summary>
     public string ApiKey { get; set; } = "";
-    public string DefaultModel { get; set; } = "gemini-2.5-flash";
+    public string DefaultModel { get; set; } = "gemini-3.5-flash";
 }
 
 public class OllamaSettings
