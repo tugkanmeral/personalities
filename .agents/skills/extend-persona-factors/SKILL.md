@@ -29,9 +29,10 @@ Before modifying C# classes, decide which extension mechanism fits the request:
 
 ### Step 1: Update C# Models & External Factor Catalog
 1. Add the property to the appropriate section class in `backend/Models/PersonaModels.cs` with a sensible English default value so existing MongoDB documents deserialize cleanly.
-2. Ensure `[BsonIgnoreExtraElements]` remains on every model class.
-3. If the field uses dropdown options, add the option list property to `FactorCatalogResponse` in `backend/Models/ArenaModels.cs` and populate its values in `backend/Seeds/factor-catalog.json`.
-4. If applicable, update initial persona definitions in `backend/Seeds/seed-personas.json` (never hardcode persona data inside C# code).
+2. A field inside an existing section needs nothing else. A new **top-level** field must also be added to `PersonaInput` in the same file, including its `ApplyTo` and `CopyOf`; otherwise it is silently dropped when a persona is saved or cloned. Never add ownership fields (`Scope`, `TenantId`, `CreatedByUserId`, `SourceTemplatePersonaId`) or memories there: clients must not set them.
+3. Ensure `[BsonIgnoreExtraElements]` remains on every model class.
+4. If the field uses dropdown options, add the option list property to `FactorCatalogResponse` in `backend/Models/ArenaModels.cs` and populate its values in `backend/Seeds/factor-catalog.json`.
+5. If applicable, update initial persona definitions in `backend/Seeds/seed-personas.json` (never hardcode persona data inside C# code). Seeds fill a new database once; editing the file does not change an existing one.
 
 ### Step 2: Update the Prompt Template & Compiler
 1. Add the corresponding placeholder to `backend/Prompts/system-prompt-template.md` and bind it in `backend/Services/PersonaCompilerService.cs`.
@@ -39,8 +40,8 @@ Before modifying C# classes, decide which extension mechanism fits the request:
 
 ### Step 3: Update TypeScript Types & Studio UI (`frontend/src/types.ts` & `App.tsx`)
 1. Add the field to the matching interface in `frontend/src/types.ts` and `DEFAULT_NEW_PERSONA` in `frontend/src/App.tsx`.
-2. Render the input control (dropdown, slider, or tag selector) in the Studio tab of `frontend/src/App.tsx`.
-3. Keep the `useEffect` for `/api/personas/preview-compile` restricted to `if (activeTab !== 'studio') return;`.
+2. Render the input control (dropdown, slider, or tag selector) in the Studio tab of `frontend/src/App.tsx`, inside the `fieldset` that disables the form for read-only personas.
+3. Keep the `useEffect` for `/api/personas/preview-compile` restricted to `if (activeTab !== 'studio') return;` and to editable personas (`if (!canEditCurrent) return;`).
 
 ### Step 4: Verification
 1. Build the backend:
@@ -50,4 +51,8 @@ Before modifying C# classes, decide which extension mechanism fits the request:
 2. Build the frontend:
    ```bash
    npm run build --prefix frontend
+   ```
+3. Run the backend tests. They use temporary `PersonalitiesTest_` databases and call no LLM; never drop the filter, because the Gemini test makes a real, billed call:
+   ```bash
+   dotnet test backend.Tests --filter "FullyQualifiedName!~GeminiConnectionTests"
    ```
