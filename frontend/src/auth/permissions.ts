@@ -12,4 +12,5 @@ export type Permission =
   | 'tenants:manage'
   | 'tenants:impersonate'
   | 'packages:publish'
-  | 'system:llm-config';
+  | 'system:llm-config'
+  | 'personas:inspect';

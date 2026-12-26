@@ -105,7 +105,7 @@ public class FrontendContractTests
         AssertPersona(await _app.PostAsync(manager, "/api/personas", new { id = own, name = "Own again" }), readOnly: false);
         AssertPersona(await _app.PostAsync(manager, $"/api/personas/{persona}/clone"), readOnly: false);
         AssertPersona(await _app.GetAsync(user, $"/api/personas/{persona}"), readOnly: true);
-        AssertIs("PersonaCharacter", await _app.PostAsync(manager, "/api/personas/preview-compile", new { name = "Preview" }));
+        AssertIs("PersonaCharacter", await _app.PostAsync(_app.God, "/api/personas/preview-compile", new { name = "Preview" }));
 
         _app.Llm.Reply = call => Task.FromResult(call.IsCompaction ? LlmStub.Summary("S") : LlmStub.Say("Noted.", "A fact."));
         AssertIs("ArenaAskResponse", await _app.PostAsync(user, "/api/arena/ask",

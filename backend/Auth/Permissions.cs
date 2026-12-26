@@ -16,6 +16,8 @@ public static class Permissions
     public const string TenantsImpersonate = "tenants:impersonate";
     public const string PackagesPublish = "packages:publish";
     public const string SystemLlmConfig = "system:llm-config";
+    /// <summary>See how a persona is compiled: its synthesized profile and system prompt.</summary>
+    public const string PersonasInspect = "personas:inspect";
     public const string PackagesToggle = "packages:toggle";
     public const string UsersManage = "users:manage";
     public const string PersonasRead = "personas:read";
@@ -29,7 +31,7 @@ public static class Permissions
     /// <summary>Can never be granted to a non-god user.</summary>
     public static readonly IReadOnlySet<string> GodOnly = new HashSet<string>
     {
-        TenantsManage, TenantsImpersonate, PackagesPublish, SystemLlmConfig
+        TenantsManage, TenantsImpersonate, PackagesPublish, SystemLlmConfig, PersonasInspect
     };
 
     private static readonly IReadOnlySet<string> ManagerPermissions = new HashSet<string>

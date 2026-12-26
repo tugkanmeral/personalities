@@ -301,7 +301,7 @@ public class UserAdministrationTests(TenancyFixture app)
 
         foreach (var bad in new[]
                  {
-                     "tenants:manage", "tenants:impersonate", "packages:publish", "system:llm-config", "no:such", "", "CHAT:USE", " chat:use", null
+                     "tenants:manage", "tenants:impersonate", "packages:publish", "system:llm-config", "personas:inspect", "no:such", "", "CHAT:USE", " chat:use", null
                  })
         {
             ApiAssert.Error(await PutAsync(app.God.In(tenant), ["dashboard:read", bad!], null), HttpStatusCode.BadRequest, "invalid_permission");

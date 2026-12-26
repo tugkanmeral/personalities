@@ -138,6 +138,7 @@ export interface PersonaCharacter {
   valuesAndInterests: ValuesAndInterestsSection;
   customFactors: CustomFactor[];
   memoryFacts?: PersonaMemoryFact[];
+  /** This and the compiled prompt are only sent to callers with personas:inspect. */
   synthesizedProfile?: SynthesizedPsychology;
   compiledSystemPromptMd?: string;
   scope?: 'global' | 'tenant';

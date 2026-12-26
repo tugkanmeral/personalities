@@ -76,6 +76,7 @@ Tenants, users and personas are not affected. The new account does not see the o
 | Workspace Admin: switch packages on and off, manage the team | ✓ (after choosing a tenant) | ✓ | – |
 | Platform Admin: tenants, limits, packages | ✓ | – | – |
 | Choose the LLM provider and model | ✓ | – | – |
+| See how a persona is compiled (psychological profile, System Prompt, JSON) | ✓ | – | – |
 
 - **Chats** are private to the user who started them. The dashboard shows the usage of the whole workspace, but hides the titles of other users' chats.
 - **Memories** are shared: what a persona learns from one user, it remembers with everyone in the same workspace. They never reach another tenant.
@@ -196,7 +197,7 @@ Requests for trying out the API by hand are in [`backend/Personalities.Api.http`
    - **Dashboard:** Demographics of the visible personas and token usage of the workspace.
    - **Multi-Persona Arena:** Ask several personas the same open or multiple-choice question and compare their answers, rankings (`1st Choice`, `2nd Choice`), inner monologues, and triggered factors side by side.
    - **Chat:** 1-on-1 and group chats with personas that remember earlier conversations.
-   - **Persona Studio:** Adjust all factors while previewing the compiled `.md` System Prompt and `.json` DNA document in real time.
+   - **Persona Studio:** Adjust all factors of a persona. The platform admin also previews the compiled `.md` System Prompt and `.json` DNA document in real time; the API does not send the compiled parts to tenants.
    - **Workspace Admin** and **Platform Admin:** See [Roles](#roles).
 
 ---

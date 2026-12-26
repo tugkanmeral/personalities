@@ -89,7 +89,7 @@ const TABS: Record<TabId, { label: string; icon: React.ReactNode }> = {
   dashboard: { label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
   arena: { label: 'Multi-Persona Arena', icon: <Sparkles className="w-4 h-4" /> },
   chat: { label: 'Persona Chat (1:1 & Group)', icon: <MessageSquare className="w-4 h-4" /> },
-  studio: { label: 'Persona Studio (DNA + MD)', icon: <Sliders className="w-4 h-4" /> },
+  studio: { label: 'Persona Studio', icon: <Sliders className="w-4 h-4" /> },
   'tenant-admin': { label: 'Workspace Admin', icon: <Building2 className="w-4 h-4" /> },
   'platform-admin': { label: 'Platform Admin', icon: <Globe className="w-4 h-4" /> },
 };
@@ -232,6 +232,8 @@ function Workspace() {
   const canConfigureLlm = hasPermission('system:llm-config');
   const canReadPersonas = hasPermission('personas:read');
   const canWritePersonas = hasPermission('personas:write');
+  // How a persona is compiled is the platform's know-how: tenants only see the factors they enter.
+  const canInspectPersonas = hasPermission('personas:inspect');
   const [notice, setNotice] = useState<Notice | null>(null);
   const tabs = visibleTabs(hasPermission, isPlatformContext);
   const [requestedTab, setActiveTab] = useState<TabId | null>(null);
@@ -535,7 +537,7 @@ function Workspace() {
   useEffect(() => {
     if (activeTab !== 'studio') return;
     // A read-only persona already carries its compiled prompt.
-    if (!canEditCurrent) return;
+    if (!canInspectPersonas || !canEditCurrent) return;
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -565,6 +567,7 @@ function Workspace() {
     };
   }, [
     activeTab,
+    canInspectPersonas,
     canEditCurrent,
     editingPersona.name,
     editingPersona.avatarEmoji,
@@ -706,7 +709,7 @@ function Workspace() {
         }
         setSaveMessage(
           stillOpen
-            ? 'Persona DNA and Markdown System Prompt saved successfully!'
+            ? 'Persona saved successfully!'
             : `${saved.name} was saved successfully!`
         );
         setTimeout(() => setSaveMessage(null), 3500);
@@ -1462,12 +1465,14 @@ function Workspace() {
           <div>
             <h1 className="text-lg font-bold tracking-tight flex items-center gap-2">
               PersonaLab
-              <span className="max-sm:hidden text-xs font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                Hybrid JSON + MD Engine
-              </span>
+              {canInspectPersonas && (
+                <span className="max-sm:hidden text-xs font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  Hybrid JSON + MD Engine
+                </span>
+              )}
             </h1>
             <p className="max-sm:hidden text-xs text-slate-400">
-              Synthetic Persona Builder & Multi-Agent Decision Arena (.NET + MongoDB)
+              Synthetic Persona Builder & Multi-Agent Decision Arena{canInspectPersonas && ' (.NET + MongoDB)'}
             </p>
           </div>
         </div>
@@ -2038,7 +2043,7 @@ function Workspace() {
                                   <p className="text-xs text-slate-400">{res.summaryTagline}</p>
                                 </div>
                               </div>
-                              {fullPersona && (
+                              {canInspectPersonas && fullPersona && (
                                 <button
                                   onClick={() => setInspectedPersona(fullPersona)}
                                   className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 shrink-0"
@@ -2586,9 +2591,10 @@ function Workspace() {
                             <div key={msg.id} className="flex items-start gap-3">
                               <button
                                 type="button"
+                                disabled={!canInspectPersonas}
                                 onClick={() => fullPersona && setInspectedPersona(fullPersona)}
-                                title="Click to inspect Persona DNA & System Prompt"
-                                className="w-9 h-9 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xl shrink-0 hover:border-indigo-500/50 transition"
+                                title={canInspectPersonas ? 'Click to inspect Persona DNA & System Prompt' : undefined}
+                                className="w-9 h-9 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xl shrink-0 enabled:hover:border-indigo-500/50 transition"
                               >
                                 {msg.avatarEmoji || '🧑'}
                               </button>
@@ -3096,10 +3102,14 @@ function Workspace() {
           ) : activeTab === 'platform-admin' ? (
             <PlatformAdminPanel onPersonasChanged={refreshPersonas} onNotice={setNotice} />
           ) : (
-            /* ================= PERSONA STUDIO (BUILDER + JSON/MD) ================= */
-            <div className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* LEFT 7 COLUMNS: FACTOR BUILDER FORM */}
-              <div className="lg:col-span-7 space-y-6">
+            /* ================= PERSONA STUDIO (BUILDER; JSON/MD FOR THE PLATFORM ONLY) ================= */
+            <div
+              className={`mx-auto p-6 grid grid-cols-1 gap-6 ${
+                canInspectPersonas ? 'max-w-7xl lg:grid-cols-12' : 'max-w-4xl'
+              }`}
+            >
+              {/* FACTOR BUILDER FORM */}
+              <div className={`min-w-0 space-y-6 ${canInspectPersonas ? 'lg:col-span-7' : ''}`}>
                 <div className="flex items-center justify-between gap-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-4">
                   <div>
                     <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
@@ -3108,7 +3118,9 @@ function Workspace() {
                     </h2>
                     <p className="text-xs text-slate-400">
                       {canEditCurrent
-                        ? 'All demographic, financial, and psychological factors compile into the System Prompt on the right in real time.'
+                        ? canInspectPersonas
+                          ? 'All demographic, financial, and psychological factors compile into the System Prompt on the right in real time.'
+                          : 'Describe the demographic, financial, and psychological background of the persona.'
                         : `This persona comes with a package and cannot be changed here.${
                             canCloneCurrent ? ' Clone it to make an editable copy.' : ''
                           }`}
@@ -3876,125 +3888,127 @@ function Workspace() {
               </div>
 
               {/* RIGHT 5 COLUMNS: LIVE HYBRID OUTPUT (MARKDOWN SYSTEM PROMPT + JSON DNA) */}
-              <div className="lg:col-span-5">
-                <div className="sticky top-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100vh-7rem)]">
-                  <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <span className="text-2xl">{editingPersona.avatarEmoji}</span>
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-100">
-                          {editingPersona.name || 'Unnamed Persona'} • Hybrid Output
-                        </h3>
-                        <p className="text-[11px] text-slate-400">
-                          Live Compiled System Prompt (.md) & JSON Schema
-                        </p>
+              {canInspectPersonas && (
+                <div className="lg:col-span-5">
+                  <div className="sticky top-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100vh-7rem)]">
+                    <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="text-2xl">{editingPersona.avatarEmoji}</span>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-100">
+                            {editingPersona.name || 'Unnamed Persona'} • Hybrid Output
+                          </h3>
+                          <p className="text-[11px] text-slate-400">
+                            Live Compiled System Prompt (.md) & JSON Schema
+                          </p>
+                        </div>
                       </div>
+
+                      <button
+                        onClick={() => {
+                          const textToCopy =
+                            previewTab === 'md'
+                              ? editingPersona.compiledSystemPromptMd || ''
+                              : JSON.stringify(editingPersona, null, 2);
+                          navigator.clipboard.writeText(textToCopy);
+                        }}
+                        className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Copy
+                      </button>
                     </div>
 
-                    <button
-                      onClick={() => {
-                        const textToCopy =
+                    {/* Output Sub-tabs */}
+                    <div className="flex border-b border-slate-800 bg-slate-950/60 p-1.5 gap-1">
+                      <button
+                        onClick={() => setPreviewTab('md')}
+                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
                           previewTab === 'md'
-                            ? editingPersona.compiledSystemPromptMd || ''
-                            : JSON.stringify(editingPersona, null, 2);
-                        navigator.clipboard.writeText(textToCopy);
-                      }}
-                      className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      Copy
-                    </button>
-                  </div>
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        Markdown Prompt (.md)
+                      </button>
+                      <button
+                        onClick={() => setPreviewTab('psych')}
+                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
+                          previewTab === 'psych'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Brain className="w-3.5 h-3.5" />
+                        Psychological Synthesis
+                      </button>
+                      <button
+                        onClick={() => setPreviewTab('json')}
+                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
+                          previewTab === 'json'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <FileJson className="w-3.5 h-3.5" />
+                        JSON DNA (.json)
+                      </button>
+                    </div>
 
-                  {/* Output Sub-tabs */}
-                  <div className="flex border-b border-slate-800 bg-slate-950/60 p-1.5 gap-1">
-                    <button
-                      onClick={() => setPreviewTab('md')}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
-                        previewTab === 'md'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      Markdown Prompt (.md)
-                    </button>
-                    <button
-                      onClick={() => setPreviewTab('psych')}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
-                        previewTab === 'psych'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <Brain className="w-3.5 h-3.5" />
-                      Psychological Synthesis
-                    </button>
-                    <button
-                      onClick={() => setPreviewTab('json')}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
-                        previewTab === 'json'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <FileJson className="w-3.5 h-3.5" />
-                      JSON DNA (.json)
-                    </button>
-                  </div>
+                    <div className="flex-1 overflow-y-auto p-4">
+                      {previewTab === 'md' && (
+                        <pre className="text-xs font-mono text-slate-200 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
+                          {editingPersona.compiledSystemPromptMd}
+                        </pre>
+                      )}
 
-                  <div className="flex-1 overflow-y-auto p-4">
-                    {previewTab === 'md' && (
-                      <pre className="text-xs font-mono text-slate-200 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
-                        {editingPersona.compiledSystemPromptMd}
-                      </pre>
-                    )}
+                      {previewTab === 'psych' && editingPersona.synthesizedProfile && (
+                        <div className="space-y-3 text-xs">
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-indigo-400 block mb-1">
+                              Developmental & Age Summary
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.developmentalSummary}
+                            </p>
+                          </div>
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-emerald-400 block mb-1">
+                              Financial Trajectory Psychology
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.financialPsychology}
+                            </p>
+                          </div>
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-purple-400 block mb-1">
+                              Big-Five Cognitive Decision Filter
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.cognitiveAndDecisionFilter}
+                            </p>
+                          </div>
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-amber-400 block mb-1">
+                              Linguistic Tone & Voice
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.linguisticTone}
+                            </p>
+                          </div>
+                        </div>
+                      )}
 
-                    {previewTab === 'psych' && editingPersona.synthesizedProfile && (
-                      <div className="space-y-3 text-xs">
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-indigo-400 block mb-1">
-                            Developmental & Age Summary
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.developmentalSummary}
-                          </p>
-                        </div>
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-emerald-400 block mb-1">
-                            Financial Trajectory Psychology
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.financialPsychology}
-                          </p>
-                        </div>
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-purple-400 block mb-1">
-                            Big-Five Cognitive Decision Filter
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.cognitiveAndDecisionFilter}
-                          </p>
-                        </div>
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-amber-400 block mb-1">
-                            Linguistic Tone & Voice
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.linguisticTone}
-                          </p>
-                        </div>
-                      </div>
-                    )}
-
-                    {previewTab === 'json' && (
-                      <pre className="text-xs font-mono text-emerald-300 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
-                        {JSON.stringify(editingPersona, null, 2)}
-                      </pre>
-                    )}
+                      {previewTab === 'json' && (
+                        <pre className="text-xs font-mono text-emerald-300 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
+                          {JSON.stringify(editingPersona, null, 2)}
+                        </pre>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
         </main>
@@ -4019,7 +4033,7 @@ function Workspace() {
       )}
 
       {/* PERSONA DNA / MD INSPECTION MODAL */}
-      {inspectedPersona && (
+      {canInspectPersonas && inspectedPersona && (
         <div
           className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setInspectedPersona(null)}

@@ -63,6 +63,55 @@ public class PersonaAccessTests(TenancyFixture app)
             HttpStatusCode.Forbidden, "forbidden");
     }
 
+    /// <summary>How a persona is compiled is the platform's know-how; tenants only get the factors.</summary>
+    [Fact]
+    public async Task CompiledParts_AreSentToGodOnly()
+    {
+        var package = await app.AddPackageAsync();
+        var tenant = await app.AddTenantAsync([package]);
+        var global = await app.AddGlobalPersonaAsync(package);
+        var manager = await app.AddUserAsync(tenant, Roles.Manager);
+        var user = await app.AddUserAsync(tenant);
+
+        async Task<List<string>> AnswersAsync(Caller caller, bool canWrite)
+        {
+            var results = new List<ApiResult>
+            {
+                await app.GetAsync(caller, "/api/personas"),
+                await app.GetAsync(caller, $"/api/personas/{global}")
+            };
+            if (canWrite)
+            {
+                var created = await app.PostAsync(caller, "/api/personas", new { name = "Own" });
+                results.Add(created);
+                results.Add(await app.PostAsync(caller, "/api/personas", new { id = created.Json.Text("id"), name = "Again" }));
+                results.Add(await app.PostAsync(caller, $"/api/personas/{global}/clone"));
+            }
+
+            results.ForEach(ApiAssert.Ok);
+            return results.Select(r => r.Body).ToList();
+        }
+
+        var toTenant = (await AnswersAsync(manager, canWrite: true)).Concat(await AnswersAsync(user, canWrite: false));
+        Assert.All(toTenant, body =>
+        {
+            Assert.Contains("\"bigFive\"", body);
+            Assert.DoesNotContain("compiledSystemPromptMd", body);
+            Assert.DoesNotContain("synthesizedProfile", body);
+        });
+        Assert.All(await AnswersAsync(app.God.In(tenant), canWrite: true), body =>
+        {
+            Assert.Contains("\"compiledSystemPromptMd\":\"#", body);
+            Assert.Contains("\"synthesizedProfile\":{", body);
+        });
+
+        // Only the answer is reduced: what a manager saved still has its prompt
+        var own = (await app.ReadAsync(manager, "/api/personas")).EnumerateArray().First(p => p.Text("name") == "Again").Text("id");
+        var stored = (await TenancyFixture.StoredAsync(app.Database.Personas, own))!;
+        Assert.NotEmpty(stored["CompiledSystemPromptMd"].AsString);
+        Assert.NotEmpty(stored["SynthesizedProfile"]["DevelopmentalSummary"].AsString);
+    }
+
     /// <summary>The second line of defence, should a route ever lose its policy.</summary>
     [Fact]
     public async Task Repository_RefusesWritesWithoutThePermission()

@@ -5,7 +5,7 @@ namespace Personalities.Api.Tests.Unit;
 public class PermissionsTests
 {
     private static readonly string[] GodOnly =
-        ["packages:publish", "system:llm-config", "tenants:impersonate", "tenants:manage"];
+        ["packages:publish", "personas:inspect", "system:llm-config", "tenants:impersonate", "tenants:manage"];
 
     private static readonly string[] Manager =
     [

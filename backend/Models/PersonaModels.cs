@@ -67,13 +67,17 @@ public class PersonaCharacter
     public List<PersonaMemoryFact> MemoryFacts { get; set; } = new();
 
     /// <summary>
-    /// Synthesized psychological profile derived from raw character factors.
+    /// Synthesized psychological profile derived from raw character factors. Only sent to callers with
+    /// personas:inspect (see PersonaEndpoints).
     /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SynthesizedPsychology SynthesizedProfile { get; set; } = new();
 
     /// <summary>
-    /// Compiled Markdown System Prompt sent to the LLM as the system instruction.
+    /// Compiled Markdown System Prompt sent to the LLM as the system instruction. Only sent to callers with
+    /// personas:inspect (see PersonaEndpoints).
     /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string CompiledSystemPromptMd { get; set; } = string.Empty;
 
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;

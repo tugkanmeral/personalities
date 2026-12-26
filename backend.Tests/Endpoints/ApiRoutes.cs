@@ -32,7 +32,7 @@ public static class ApiRoutes
         new("GET", "/api/dashboard/token-usage", Permissions.DashboardRead, Managers),
 
         new("GET", "/api/factors/catalog", Permissions.PersonasWrite, Managers),
-        new("POST", "/api/personas/preview-compile", Permissions.PersonasWrite, Managers),
+        new("POST", "/api/personas/preview-compile", Permissions.PersonasInspect, OnlyGod),
         new("GET", "/api/personas", Permissions.PersonasRead, Everybody),
         new("GET", "/api/personas/{id}", Permissions.PersonasRead, Everybody),
         new("POST", "/api/personas", Permissions.PersonasWrite, Managers),
