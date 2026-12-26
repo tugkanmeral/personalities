@@ -11,6 +11,7 @@ import {
   Tag,
   Users,
 } from 'lucide-react';
+import { apiFetch, isAbortError } from './api/client';
 import { DemographicsDashboard, TokenUsageDashboard, DashboardCacheInfo } from './types';
 
 // Validated categorical slots (dark surface): colors follow the entity, never its rank.
@@ -58,19 +59,26 @@ interface DashboardProps {
 export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) {
   const [demographics, setDemographics] = useState<DemographicsDashboard | null>(null);
   const [tokens, setTokens] = useState<TokenUsageDashboard | null>(null);
-  const [loadingDemo, setLoadingDemo] = useState(false);
-  const [loadingTokens, setLoadingTokens] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadingDemo, setLoadingDemo] = useState(true);
+  const [loadingTokens, setLoadingTokens] = useState(true);
+  // Two requests, so the success of one must not hide the failure of the other.
+  const [demoError, setDemoError] = useState<string | null>(null);
+  const [tokensError, setTokensError] = useState<string | null>(null);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
 
   // Per-mount client memo: switching back to an already viewed label is instant (no request at all).
   // The backend keeps its own in-memory cache, so even first views of a label never hit MongoDB.
   const demoMemo = useRef(new Map<string, DemographicsDashboard>());
+  const demoSeqRef = useRef(0);
 
   const loadDemographics = useCallback(async (label: string, refresh = false) => {
+    // Only the latest request may update the view: a slow answer for a previous label would replace it.
+    const seq = ++demoSeqRef.current;
     const memo = demoMemo.current.get(label);
     if (memo && !refresh) {
       setDemographics(memo);
+      setDemoError(null);
+      setLoadingDemo(false);
       return;
     }
     setLoadingDemo(true);
@@ -78,28 +86,31 @@ export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) 
       const params = new URLSearchParams();
       if (label) params.set('label', label);
       if (refresh) params.set('refresh', 'true');
-      const res = await fetch(`/api/dashboard/demographics?${params.toString()}`);
+      const res = await apiFetch(`/api/dashboard/demographics?${params.toString()}`);
       if (!res.ok) throw new Error(`Demographics request failed (${res.status})`);
       const data: DemographicsDashboard = await res.json();
       demoMemo.current.set(label, data);
+      if (seq !== demoSeqRef.current) return;
       setDemographics(data);
-      setError(null);
+      setDemoError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not load demographics.');
+      if (seq !== demoSeqRef.current || isAbortError(e)) return;
+      setDemoError(e instanceof Error ? e.message : 'Could not load demographics.');
     } finally {
-      setLoadingDemo(false);
+      if (seq === demoSeqRef.current) setLoadingDemo(false);
     }
   }, []);
 
   const loadTokens = useCallback(async (refresh = false) => {
     setLoadingTokens(true);
     try {
-      const res = await fetch(`/api/dashboard/token-usage${refresh ? '?refresh=true' : ''}`);
+      const res = await apiFetch(`/api/dashboard/token-usage${refresh ? '?refresh=true' : ''}`);
       if (!res.ok) throw new Error(`Token usage request failed (${res.status})`);
       setTokens(await res.json());
-      setError(null);
+      setTokensError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not load token usage.');
+      if (isAbortError(e)) return;
+      setTokensError(e instanceof Error ? e.message : 'Could not load token usage.');
     } finally {
       setLoadingTokens(false);
     }
@@ -159,9 +170,11 @@ export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) 
         </div>
       </div>
 
-      {error && (
-        <div className="text-sm px-4 py-3 rounded-xl border border-red-500/40 bg-red-500/10 text-red-200">{error}</div>
-      )}
+      {[...new Set([demoError, tokensError])].filter(Boolean).map((error) => (
+        <div key={error} className="text-sm px-4 py-3 rounded-xl border border-red-500/40 bg-red-500/10 text-red-200">
+          {error}
+        </div>
+      ))}
 
       {/* ================= DEMOGRAPHICS ================= */}
       <section className="space-y-3">
@@ -186,8 +199,8 @@ export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) 
         </div>
 
         <div className={`grid grid-cols-1 lg:grid-cols-5 gap-4 transition-opacity ${loadingDemo ? 'opacity-60' : ''}`}>
-          <GenderCard data={demographics} />
-          <AgeCard data={demographics} onTip={showTip} onHideTip={hideTip} />
+          <GenderCard data={demographics} loading={loadingDemo} />
+          <AgeCard data={demographics} loading={loadingDemo} onTip={showTip} onHideTip={hideTip} />
         </div>
       </section>
 
@@ -209,7 +222,7 @@ export function Dashboard({ labelFilter, onLabelFilterChange }: DashboardProps) 
           </>
         ) : (
           <div className="text-sm text-slate-500 p-6 rounded-xl border border-slate-800 bg-slate-900/40">
-            Loading token usage…
+            {loadingTokens ? 'Loading token usage…' : 'Token usage could not be loaded.'}
           </div>
         )}
       </section>
@@ -306,12 +319,12 @@ function Legend({ items }: { items: { label: string; color: string }[] }) {
 
 // ================= 1. GENDER =================
 
-function GenderCard({ data }: { data: DemographicsDashboard | null }) {
+function GenderCard({ data, loading }: { data: DemographicsDashboard | null; loading: boolean }) {
   const total = data?.filteredPersonas ?? 0;
   return (
     <Card title="Gender Distribution" icon={<Users className="w-4 h-4 text-indigo-400" />} className="lg:col-span-2">
       {!data ? (
-        <div className="text-sm text-slate-500">Loading…</div>
+        <div className="text-sm text-slate-500">{loading ? 'Loading…' : 'Could not be loaded.'}</div>
       ) : total === 0 ? (
         <div className="text-sm text-slate-500">No personas in this group.</div>
       ) : (
@@ -354,10 +367,12 @@ function GenderCard({ data }: { data: DemographicsDashboard | null }) {
 
 function AgeCard({
   data,
+  loading,
   onTip,
   onHideTip,
 }: {
   data: DemographicsDashboard | null;
+  loading: boolean;
   onTip: (e: React.MouseEvent, title: string, rows: TooltipState['rows']) => void;
   onHideTip: () => void;
 }) {
@@ -374,7 +389,7 @@ function AgeCard({
   return (
     <Card title="Age Distribution" icon={<Activity className="w-4 h-4 text-indigo-400" />} className="lg:col-span-3">
       {!data ? (
-        <div className="text-sm text-slate-500">Loading…</div>
+        <div className="text-sm text-slate-500">{loading ? 'Loading…' : 'Could not be loaded.'}</div>
       ) : data.filteredPersonas === 0 ? (
         <div className="text-sm text-slate-500">No personas in this group.</div>
       ) : (

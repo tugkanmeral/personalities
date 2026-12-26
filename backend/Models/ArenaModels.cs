@@ -1,8 +1,10 @@
+using System.Text.Json.Serialization;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 
 namespace Personalities.Api.Models;
 
+/// <summary>Provider, Model and ApiKeyOverride count only for callers with system:llm-config (see LlmCallOptions).</summary>
 public class ArenaAskRequest
 {
     public List<string> PersonaIds { get; set; } = new();
@@ -62,6 +64,13 @@ public class ArenaAskResponse
     [BsonId]
     [BsonRepresentation(BsonType.String)]
     public string SessionId { get; set; } = Guid.NewGuid().ToString("N");
+
+    [JsonIgnore]
+    public string? TenantId { get; set; }
+
+    [JsonIgnore]
+    public string? OwnerUserId { get; set; }
+
     public string Question { get; set; } = string.Empty;
     public List<string> Options { get; set; } = new();
     public List<PersonaAnswerResult> Results { get; set; } = new();

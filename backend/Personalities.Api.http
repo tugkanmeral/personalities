@@ -1,6 +1,192 @@
-@Personalities.Api_HostAddress = http://localhost:5022
+# PersonaLab API requests for editors that support .http files.
+#
+# Set PERSONALAB_EMAIL and PERSONALAB_PASSWORD in the environment before you start the editor; never write
+# credentials or tokens into this file. Send "login" first: the other requests take the access token from its
+# response. The token is valid for 20 minutes by default; after that, send "login" again.
+#
+# Errors have the form { "error": "...", "code": "..." }.
 
-GET {{Personalities.Api_HostAddress}}/weatherforecast/
-Accept: application/json
+@host = http://localhost:5022
+@token = {{login.response.body.$.accessToken}}
 
-###
+# Copy these from the responses of the list requests
+@tenantId = REPLACE_WITH_TENANT_ID
+@userId = REPLACE_WITH_USER_ID
+@personaId = REPLACE_WITH_PERSONA_ID
+@sessionId = REPLACE_WITH_CHAT_SESSION_ID
+@packageKey = starter-pack
+
+### Health (no sign-in needed; does not check the database)
+GET {{host}}/api/health
+
+### Sign in (10 attempts per minute and address by default)
+# @name login
+POST {{host}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{$processEnv PERSONALAB_EMAIL}}",
+  "password": "{{$processEnv PERSONALAB_PASSWORD}}"
+}
+
+### Who am I, with role, tenant and permissions
+GET {{host}}/api/auth/me
+Authorization: Bearer {{token}}
+
+### Status (database and LLM details only for the platform admin)
+GET {{host}}/api/status
+Authorization: Bearer {{token}}
+
+# ================= Personas, chat, arena (all roles) =================
+
+### Personas the caller can see; ?label= filters by group or package
+GET {{host}}/api/personas
+Authorization: Bearer {{token}}
+
+### Clone a persona into the caller's tenant (manager, platform admin)
+POST {{host}}/api/personas/{{personaId}}/clone
+Authorization: Bearer {{token}}
+
+### Start a chat; more than one persona makes it a group chat
+POST {{host}}/api/chat/sessions
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "personaIds": ["{{personaId}}"]
+}
+
+### Send a message (calls the LLM)
+POST {{host}}/api/chat/sessions/{{sessionId}}/messages
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "content": "Hello! How was your day?"
+}
+
+### The caller's own chats
+GET {{host}}/api/chat/sessions
+Authorization: Bearer {{token}}
+
+### Ask the arena (calls the LLM once per persona)
+POST {{host}}/api/arena/ask
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "personaIds": ["{{personaId}}"],
+  "question": "Which holiday would you choose?",
+  "options": ["Beach", "Mountains", "City trip"]
+}
+
+# ================= Workspace administration (manager, or platform admin with X-Tenant-Id) =================
+
+### Packages allowed for the tenant
+GET {{host}}/api/tenant/packages
+Authorization: Bearer {{token}}
+
+### Switch a package on or off for the tenant's users
+PUT {{host}}/api/tenant/packages/{{packageKey}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "enabled": true
+}
+
+### Team of the tenant
+GET {{host}}/api/users
+Authorization: Bearer {{token}}
+
+### Add a user (role: user or manager; password: 10 to 128 characters)
+POST {{host}}/api/users
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "email": "new.user@example.com",
+  "displayName": "New User",
+  "password": "{{$processEnv PERSONALAB_NEW_USER_PASSWORD}}",
+  "role": "user"
+}
+
+### Change a user (all three fields are required)
+PUT {{host}}/api/users/{{userId}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "displayName": "New User",
+  "role": "user",
+  "isActive": true
+}
+
+# ================= Platform administration (platform admin only) =================
+
+### Tenants
+GET {{host}}/api/tenants
+Authorization: Bearer {{token}}
+
+### New tenant with its first manager
+# Limits: 0 = unlimited. Without "allowedPackageKeys" the tenant gets the packages that are allowed by default.
+# Every package starts switched off until the manager switches it on.
+POST {{host}}/api/tenants
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "name": "Example Customer",
+  "slug": "example-customer",
+  "plan": "standard",
+  "maxUsers": 10,
+  "maxCustomPersonas": 0,
+  "manager": {
+    "email": "manager@example.com",
+    "displayName": "Example Manager",
+    "password": "{{$processEnv PERSONALAB_NEW_USER_PASSWORD}}"
+  }
+}
+
+### Replace the packages a tenant may use
+PUT {{host}}/api/tenants/{{tenantId}}/allowed-packages
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "packageKeys": ["{{packageKey}}"]
+}
+
+### All packages
+GET {{host}}/api/packages
+Authorization: Bearer {{token}}
+
+### New package (the key is the persona label)
+POST {{host}}/api/packages
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "key": "example-package",
+  "displayName": "Example Package",
+  "description": "",
+  "category": "",
+  "isDefaultIncluded": false
+}
+
+### Publish or unpublish a package
+PUT {{host}}/api/packages/{{packageKey}}/publish
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "published": true
+}
+
+### Work inside a customer tenant (other roles: the header is ignored)
+GET {{host}}/api/personas
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenantId}}
+
+### Sign out (ends the session of the refresh cookie)
+POST {{host}}/api/auth/logout

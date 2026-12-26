@@ -1,7 +1,18 @@
+using System.Text.Json.Serialization;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
+using Personalities.Api.Services;
 
 namespace Personalities.Api.Models;
+
+public static class PersonaScope
+{
+    /// <summary>Owned by the platform; tenants see it through persona packages.</summary>
+    public const string Global = "global";
+
+    /// <summary>Owned by exactly one tenant.</summary>
+    public const string Tenant = "tenant";
+}
 
 [BsonIgnoreExtraElements]
 public class PersonaCharacter
@@ -9,6 +20,23 @@ public class PersonaCharacter
     [BsonId]
     [BsonRepresentation(BsonType.String)]
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    /// <summary>See PersonaScope. Null = not migrated yet, visible to nobody.</summary>
+    public string? Scope { get; set; }
+
+    /// <summary>The owning tenant; null for global personas.</summary>
+    [JsonIgnore]
+    public string? TenantId { get; set; }
+
+    [JsonIgnore]
+    public string? CreatedByUserId { get; set; }
+
+    /// <summary>The persona this one was cloned from.</summary>
+    public string? SourceTemplatePersonaId { get; set; }
+
+    /// <summary>Computed per caller, never stored.</summary>
+    [BsonIgnore]
+    public bool IsReadOnly { get; set; }
 
     public string Name { get; set; } = string.Empty;
     public string AvatarEmoji { get; set; } = "🧑";
@@ -32,21 +60,76 @@ public class PersonaCharacter
 
     /// <summary>
     /// Persistent cross-session memory vault for this persona (remembered across 1-on-1 and Group Chats).
+    /// Stored per tenant in PersonaMemories and filled per request; never part of the persona document, because
+    /// a global persona is shared by all tenants.
     /// </summary>
+    [BsonIgnore]
     public List<PersonaMemoryFact> MemoryFacts { get; set; } = new();
 
     /// <summary>
-    /// Synthesized psychological profile derived from raw character factors.
+    /// Synthesized psychological profile derived from raw character factors. Only sent to callers with
+    /// personas:inspect (see PersonaEndpoints).
     /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SynthesizedPsychology SynthesizedProfile { get; set; } = new();
 
     /// <summary>
-    /// Compiled Markdown System Prompt sent to the LLM as the system instruction.
+    /// Compiled Markdown System Prompt sent to the LLM as the system instruction. Only sent to callers with
+    /// personas:inspect (see PersonaEndpoints).
     /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string CompiledSystemPromptMd { get; set; } = string.Empty;
 
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// The only persona type bound from request bodies. Ownership, timestamps, memories and compiled fields are
+/// missing on purpose: whatever a client sends for them is dropped.
+/// </summary>
+public class PersonaInput
+{
+    /// <summary>Empty creates a new persona.</summary>
+    public string? Id { get; set; }
+    public string? Name { get; set; }
+    public string? AvatarEmoji { get; set; }
+    public string? SummaryTagline { get; set; }
+    public List<string?>? Labels { get; set; }
+    public DemographicsSection? Demographics { get; set; }
+    public SocioEconomicSection? SocioEconomic { get; set; }
+    public BigFiveSection? BigFive { get; set; }
+    public ValuesAndInterestsSection? ValuesAndInterests { get; set; }
+    public List<CustomFactor?>? CustomFactors { get; set; }
+
+    /// <summary>The character definition of an existing persona, without its id and labels.</summary>
+    public static PersonaInput CopyOf(PersonaCharacter source) => new()
+    {
+        Name = source.Name,
+        AvatarEmoji = source.AvatarEmoji,
+        SummaryTagline = source.SummaryTagline,
+        Demographics = source.Demographics,
+        SocioEconomic = source.SocioEconomic,
+        BigFive = source.BigFive,
+        ValuesAndInterests = source.ValuesAndInterests,
+        CustomFactors = source.CustomFactors?.ToList<CustomFactor?>()
+    };
+
+    /// <summary>Overwrites the editable fields of the persona; missing sections and lists become defaults.</summary>
+    public void ApplyTo(PersonaCharacter persona)
+    {
+        persona.Name = Name ?? string.Empty;
+        persona.AvatarEmoji = string.IsNullOrWhiteSpace(AvatarEmoji) ? "🧑" : AvatarEmoji;
+        persona.SummaryTagline = SummaryTagline ?? string.Empty;
+        persona.Labels = PersonaLabels.Normalize(Labels);
+        persona.Demographics = Demographics ?? new DemographicsSection();
+        persona.SocioEconomic = SocioEconomic ?? new SocioEconomicSection();
+        persona.BigFive = BigFive ?? new BigFiveSection();
+        persona.ValuesAndInterests = ValuesAndInterests ?? new ValuesAndInterestsSection();
+        persona.ValuesAndInterests.Interests ??= new List<string>();
+        persona.ValuesAndInterests.Dislikes ??= new List<string>();
+        persona.CustomFactors = (CustomFactors ?? new List<CustomFactor?>()).OfType<CustomFactor>().ToList();
+    }
 }
 
 [BsonIgnoreExtraElements]
@@ -129,10 +212,15 @@ public class SynthesizedPsychology
     public List<string> BehavioralRules { get; set; } = new();
 }
 
+/// <summary>A memory fact as exposed by the API and as embedded in chat sessions. The vault stores PersonaMemory.</summary>
 [BsonIgnoreExtraElements]
 public class PersonaMemoryFact
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..10];
+
+    /// <summary>The user whose chat produced the fact; null when unknown (migrated data).</summary>
+    public string? OwnerUserId { get; set; }
+
     public string PersonaId { get; set; } = string.Empty;
     public string PersonaName { get; set; } = string.Empty;
     public string Fact { get; set; } = string.Empty;
@@ -155,4 +243,43 @@ public class PersonaMemoryFact
 
     public string SourceSessionId { get; set; } = string.Empty;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// One fact a persona remembers inside one tenant; shared by all users of that tenant, never across tenants.
+/// Not derived from PersonaMemoryFact: that type is embedded in chat sessions and must not carry a tenant id.
+/// </summary>
+[BsonIgnoreExtraElements]
+public class PersonaMemory
+{
+    /// <summary>Derived from tenant, persona and fact text (PersonaMemoryRepository.FactId), so duplicates collide.</summary>
+    [BsonId]
+    [BsonRepresentation(BsonType.String)]
+    public string Id { get; set; } = string.Empty;
+
+    public string TenantId { get; set; } = string.Empty;
+    public string? OwnerUserId { get; set; }
+    public string PersonaId { get; set; } = string.Empty;
+    public string PersonaName { get; set; } = string.Empty;
+    public string Fact { get; set; } = string.Empty;
+    public bool IsConfidential { get; set; }
+    public string SourceMode { get; set; } = "1on1";
+    public string SourceContextLabel { get; set; } = string.Empty;
+    public string SourceSessionId { get; set; } = string.Empty;
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    /// <summary>Only the owner learns which chat session the fact came from.</summary>
+    public PersonaMemoryFact ToFact(string callerUserId) => new()
+    {
+        Id = Id,
+        OwnerUserId = OwnerUserId,
+        PersonaId = PersonaId,
+        PersonaName = PersonaName,
+        Fact = Fact,
+        IsConfidential = IsConfidential,
+        SourceMode = SourceMode,
+        SourceContextLabel = SourceContextLabel,
+        SourceSessionId = OwnerUserId == callerUserId ? SourceSessionId : string.Empty,
+        CreatedAtUtc = CreatedAtUtc
+    };
 }

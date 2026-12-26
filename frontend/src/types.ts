@@ -1,3 +1,67 @@
+// ================= AUTH & TENANCY =================
+
+export type UserRole = 'god' | 'manager' | 'user';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  tenantId: string | null;
+  tenantName: string | null;
+  permissions: string[];
+}
+
+export interface AuthSession {
+  accessToken: string;
+  expiresAtUtc: string;
+  user: AuthUser;
+}
+
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string;
+  status: 'Active' | 'Suspended';
+  plan: string;
+  allowedPackageKeys: string[];
+  enabledPackageKeys: string[];
+  maxUsers: number;
+  maxCustomPersonas: number;
+  isSystem: boolean;
+  userCount: number;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface TenantUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: 'manager' | 'user';
+  isActive: boolean;
+  lastLoginAtUtc: string | null;
+  createdAtUtc: string;
+}
+
+/** The key equals the persona label that puts a global persona into the package. */
+export interface PersonaPackage {
+  key: string;
+  displayName: string;
+  description: string;
+  category: string;
+  isPublished: boolean;
+  isDefaultIncluded: boolean;
+  personaCount: number;
+  updatedAtUtc: string;
+}
+
+export interface TenantPackage extends PersonaPackage {
+  isEnabled: boolean;
+}
+
+// ================= PERSONAS =================
+
 export interface DemographicsSection {
   age: number;
   gender: string;
@@ -59,6 +123,7 @@ export interface PersonaMemoryFact {
   sourceContextLabel?: string;
   sourceSessionId: string;
   createdAtUtc: string;
+  ownerUserId?: string | null;
 }
 
 export interface PersonaCharacter {
@@ -73,8 +138,12 @@ export interface PersonaCharacter {
   valuesAndInterests: ValuesAndInterestsSection;
   customFactors: CustomFactor[];
   memoryFacts?: PersonaMemoryFact[];
+  /** This and the compiled prompt are only sent to callers with personas:inspect. */
   synthesizedProfile?: SynthesizedPsychology;
   compiledSystemPromptMd?: string;
+  scope?: 'global' | 'tenant';
+  sourceTemplatePersonaId?: string | null;
+  isReadOnly?: boolean;
   createdAtUtc?: string;
   updatedAtUtc?: string;
 }
@@ -129,13 +198,14 @@ export interface ArenaAskResponse {
 
 export interface SystemStatus {
   mongoConnected: boolean;
-  databaseName: string;
   personaCount: number;
-  defaultProvider: string;
-  geminiConfigured: boolean;
-  geminiDefaultModel: string;
-  ollamaBaseUrl: string;
-  ollamaDefaultModel: string;
+  // Sent only to callers allowed to see infrastructure details.
+  databaseName?: string;
+  defaultProvider?: string;
+  geminiConfigured?: boolean;
+  geminiDefaultModel?: string;
+  ollamaBaseUrl?: string;
+  ollamaDefaultModel?: string;
   ollamaAvailableModels?: string[];
 }
 

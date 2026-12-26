@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 
@@ -9,6 +10,17 @@ public class ChatSession
     [BsonId]
     [BsonRepresentation(BsonType.String)]
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    [JsonIgnore]
+    public string? TenantId { get; set; }
+
+    /// <summary>Only this user can see the session.</summary>
+    [JsonIgnore]
+    public string? OwnerUserId { get; set; }
+
+    /// <summary>Incremented on every save, so a save based on an outdated copy is detected.</summary>
+    [JsonIgnore]
+    public long Revision { get; set; }
 
     public string Title { get; set; } = "New Conversation";
     public bool IsGroupChat { get; set; }
@@ -37,7 +49,7 @@ public class ChatSession
     public int CompactionTokensSpent { get; set; }
 
     /// <summary>
-    /// Memory facts extracted during this chat session (also persisted to each Persona's cross-session MemoryFacts vault).
+    /// Memory facts extracted during this chat session (also persisted to the PersonaMemories vault).
     /// </summary>
     public List<PersonaMemoryFact> MemoryFacts { get; set; } = new();
 
@@ -166,6 +178,7 @@ public class CreateChatSessionRequest
     public string? Title { get; set; }
 }
 
+/// <summary>Provider, Model and ApiKeyOverride count only for callers with system:llm-config (see LlmCallOptions).</summary>
 public class SendChatMessageRequest
 {
     /// <summary>
@@ -190,6 +203,7 @@ public class SendChatMessageRequest
     public string? ApiKeyOverride { get; set; }
 }
 
+/// <summary>Provider, Model and ApiKeyOverride count only for callers with system:llm-config (see LlmCallOptions).</summary>
 public class CompactChatSessionRequest
 {
     public string? Provider { get; set; }

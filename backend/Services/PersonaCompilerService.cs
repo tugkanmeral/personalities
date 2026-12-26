@@ -9,8 +9,8 @@ public class PersonaCompilerService
 
     public PersonaCompilerService(IWebHostEnvironment? env = null)
     {
-        var basePath = env?.ContentRootPath ?? AppContext.BaseDirectory;
-        _systemPromptTemplatePath = Path.Combine(basePath, "Prompts", "system-prompt-template.md");
+        _systemPromptTemplatePath = PromptTemplates.PathOf(
+            env?.ContentRootPath ?? AppContext.BaseDirectory, PromptTemplates.SystemPrompt);
     }
 
     public PersonaCharacter CompilePersona(PersonaCharacter persona)
@@ -77,11 +77,6 @@ public class PersonaCompilerService
 
     public string BuildMarkdownSystemPrompt(PersonaCharacter p)
     {
-        if (!File.Exists(_systemPromptTemplatePath))
-        {
-            return $"# {p.Name} ({p.AvatarEmoji})\nAge: {p.Demographics.Age}, {p.SocioEconomic.Profession}";
-        }
-
         var template = File.ReadAllText(_systemPromptTemplatePath);
         var psych = p.SynthesizedProfile;
 

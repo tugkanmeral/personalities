@@ -27,7 +27,22 @@ import {
   Archive,
   ShieldCheck,
   LayoutDashboard,
+  Building2,
+  CopyPlus,
+  Eye,
 } from 'lucide-react';
+import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
+import { FormModal } from './admin/shared';
+import { TenantAdminPanel } from './admin/TenantAdminPanel';
+import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from './api/client';
+import { canClonePersona, canDeleteFact, canEditPersona, defaultTab, TabId, visibleTabs } from './auth/access';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { AuthSplash, LoginPage } from './auth/LoginPage';
+import { LabelsField } from './components/LabelsField';
+import { ReadOnlyBadge } from './components/ReadOnlyBadge';
+import { TenantSwitcher } from './components/TenantSwitcher';
+import { Notice, NoticeToast } from './components/ui';
+import { UserMenu } from './components/UserMenu';
 import { Dashboard } from './Dashboard';
 import {
   ArenaAskResponse,
@@ -40,10 +55,61 @@ import {
   FactorCatalog,
   PersonaCharacter,
   PersonaMemoryFact,
+  PersonaPackage,
   SystemStatus,
 } from './types';
 
 const CHAT_MESSAGES_PAGE_SIZE = 10;
+
+/** Tailwind's xl: from here on the memory panel fits beside the chat; below it covers the chat. */
+const WIDE_SCREEN_QUERY = '(min-width: 80rem)';
+
+/** Pauses before looking again for a turn whose answer got lost; the server may still be working on it. */
+const LOST_TURN_RECHECK_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+const LOST_TURN_CHECK_TIMEOUT_MS = 15_000;
+
+/** A chat turn that was sent without an answer coming back. */
+interface LostTurn {
+  sessionId: string;
+  /** Number of messages in the chat before the turn. */
+  countBefore: number;
+  isPartOfTurn: (message: ChatMessage) => boolean;
+  onStored?: () => void;
+  texts: { checking: string; stored: string; missing: string; unknown: string };
+}
+
+interface ChatDraft {
+  text: string;
+  replyTo: ChatMessage | null;
+}
+
+const EMPTY_CHAT_DRAFT: ChatDraft = { text: '', replyTo: null };
+
+const TABS: Record<TabId, { label: string; icon: React.ReactNode }> = {
+  dashboard: { label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
+  arena: { label: 'Multi-Persona Arena', icon: <Sparkles className="w-4 h-4" /> },
+  chat: { label: 'Persona Chat (1:1 & Group)', icon: <MessageSquare className="w-4 h-4" /> },
+  studio: { label: 'Persona Studio', icon: <Sliders className="w-4 h-4" /> },
+  'tenant-admin': { label: 'Workspace Admin', icon: <Building2 className="w-4 h-4" /> },
+  'platform-admin': { label: 'Platform Admin', icon: <Globe className="w-4 h-4" /> },
+};
+
+/** Avatars shown in the chat header before the rest is summed up as "+N". */
+const MAX_HEADER_AVATARS = 4;
+
+const panelToggleClass = (open: boolean) =>
+  `flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition ${
+    open
+      ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
+      : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white'
+  }`;
+
+/** Whether two states of the Studio form hold the same input; the live preview fills the compiled fields on its own. */
+function hasSameInput(a: PersonaCharacter, b: PersonaCharacter): boolean {
+  const input = (p: PersonaCharacter) =>
+    JSON.stringify({ ...p, synthesizedProfile: undefined, compiledSystemPromptMd: undefined });
+  return a === b || input(a) === input(b);
+}
 
 const EMOJI_OPTIONS = ['🏍️', '🎀', '📰', '👩‍💻', '👨‍🔬', '🎨', '🧒', '👵', '🚀', '🎸', '📚', '💼'];
 
@@ -137,12 +203,52 @@ const GEMINI_MODEL_TIERS = [
 ];
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'arena' | 'chat' | 'studio'>('dashboard');
+  return (
+    <AuthProvider>
+      <AuthGate />
+    </AuthProvider>
+  );
+}
+
+function AuthGate() {
+  const { status, workspaceKey, notice, clearNotice } = useAuth();
+  if (status === 'loading' || status === 'unavailable') return <AuthSplash />;
+  if (status === 'anonymous') return <LoginPage />;
+  return (
+    <>
+      {/* The key is the reset mechanism: another user or tenant gets a fresh Workspace without any old state. */}
+      <Workspace key={workspaceKey} />
+      {notice && (
+        <div className="fixed top-20 inset-x-0 mx-auto z-50 max-w-md w-full px-4">
+          <NoticeToast notice={notice} onDismiss={clearNotice} />
+        </div>
+      )}
+    </>
+  );
+}
+
+function Workspace() {
+  const { hasPermission, isPlatformContext, user } = useAuth();
+  const canConfigureLlm = hasPermission('system:llm-config');
+  const canReadPersonas = hasPermission('personas:read');
+  const canWritePersonas = hasPermission('personas:write');
+  // How a persona is compiled is the platform's know-how: tenants only see the factors they enter.
+  const canInspectPersonas = hasPermission('personas:inspect');
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const tabs = visibleTabs(hasPermission, isPlatformContext);
+  const [requestedTab, setActiveTab] = useState<TabId | null>(null);
+  const activeTab = requestedTab && tabs.includes(requestedTab) ? requestedTab : defaultTab(tabs);
+  const hasPersonaPool = activeTab === 'arena' || activeTab === 'chat' || activeTab === 'studio';
   const [personas, setPersonas] = useState<PersonaCharacter[]>([]);
+  const [personasLoaded, setPersonasLoaded] = useState(false);
+  const personasSeqRef = useRef(0);
+  const personaLoadsRef = useRef(0);
+  const [personaToDelete, setPersonaToDelete] = useState<PersonaCharacter | null>(null);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<string[]>([]);
   const [labelFilter, setLabelFilter] = useState<string>('');
   const [catalog, setCatalog] = useState<FactorCatalog | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
 
   // LLM Provider & Model State
   const [provider, setProvider] = useState<'Gemini' | 'Ollama'>('Ollama');
@@ -150,9 +256,7 @@ export function App() {
     () => localStorage.getItem('personalab_gemini_model') || 'gemini-3.5-flash-lite'
   );
   const [ollamaModel, setOllamaModel] = useState('hf.co/inclusionAI/Ling-3.0-tiny-GGUF:Q4_K_M');
-  const [apiKeyOverride, setApiKeyOverride] = useState<string>(
-    () => localStorage.getItem('personalab_gemini_key') || ''
-  );
+  const [apiKeyOverride, setApiKeyOverride] = useState('');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   // Arena State
@@ -169,12 +273,17 @@ export function App() {
   const [activeChatSession, setActiveChatSession] = useState<ChatSession | null>(null);
   const [loadingChatSession, setLoadingChatSession] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
-  const [chatInput, setChatInput] = useState('');
+  // Composer content per chat id, so a draft or reply target can never end up in another chat.
+  const [chatDrafts, setChatDrafts] = useState<Record<string, ChatDraft>>({});
   const [chatSending, setChatSending] = useState(false);
+  const [startingChat, setStartingChat] = useState(false);
+  const startingChatRef = useRef(false);
   const [compactingMemory, setCompactingMemory] = useState(false);
   const [targetResponderIds, setTargetResponderIds] = useState<string[]>([]);
-  const [replyToMessage, setReplyToMessage] = useState<ChatMessage | null>(null);
-  const [showMemoryInspector, setShowMemoryInspector] = useState(true);
+  const [showMemoryInspector, setShowMemoryInspector] = useState(() => window.matchMedia(WIDE_SCREEN_QUERY).matches);
+  // Small screens only: the persona pool and the chat list lie over the content instead of beside it.
+  const [poolOpen, setPoolOpen] = useState(false);
+  const [chatListOpen, setChatListOpen] = useState(false);
   const [recentMemoryBanner, setRecentMemoryBanner] = useState<PersonaMemoryFact[]>([]);
   const [chatToastWarnings, setChatToastWarnings] = useState<ChatTurnError[]>([]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -184,67 +293,207 @@ export function App() {
   const prependScrollSnapshotRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const loadingOlderMessagesRef = useRef(false);
   const justCreatedSessionIdRef = useRef<string | null>(null);
+  const chatLoadSeqRef = useRef(0);
+  const pendingChatIdRef = useRef<string | null>(null);
+  const chatSessionsRef = useRef<ChatSession[]>(chatSessions);
+  chatSessionsRef.current = chatSessions;
+  // Answers that were still on their way must not bring a deleted chat back.
+  const deletedChatIdsRef = useRef(new Set<string>());
+  /** The turn being looked for per chat id; a newer turn in the same chat ends the search. */
+  const lostTurnsRef = useRef(new Map<string, LostTurn>());
+  // Chats the server refused to continue because a participant is not visible any more.
+  const [unavailableSessionIds, setUnavailableSessionIds] = useState<ReadonlySet<string>>(new Set());
+  const { text: chatInput, replyTo: replyToMessage } =
+    chatDrafts[activeChatSession?.id ?? ''] ?? EMPTY_CHAT_DRAFT;
 
   // Studio State
   const [editingPersona, setEditingPersona] = useState<PersonaCharacter>(DEFAULT_NEW_PERSONA);
   const [previewTab, setPreviewTab] = useState<'md' | 'json' | 'psych'>('md');
   const [interestInput, setInterestInput] = useState('');
   const [dislikeInput, setDislikeInput] = useState('');
+  const editingPersonaRef = useRef(editingPersona);
+  editingPersonaRef.current = editingPersona;
+  // A new object per opening, so a late answer can tell whether the user has moved on.
+  const openedRef = useRef({ persona: editingPersona });
   const [savingPersona, setSavingPersona] = useState(false);
+  const savingPersonaRef = useRef(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [cloningPersonaId, setCloningPersonaId] = useState<string | null>(null);
+  const cloningRef = useRef(false);
+  // undefined after a failed load: labels can then be typed instead.
+  const [packages, setPackages] = useState<PersonaPackage[] | null | undefined>(null);
+  const canEditCurrent = canEditPersona(hasPermission, editingPersona);
+  const canCloneCurrent = canClonePersona(hasPermission, editingPersona);
+  // A global persona gets its labels from the packages; a tenant persona has free group labels.
+  const picksPackages = isPlatformContext && hasPermission('packages:publish');
+
+  const missingFrom = (session: ChatSession) =>
+    personasLoaded
+      ? session.participants.filter((part) => !personas.some((p) => p.id === part.personaId))
+      : [];
+  const isBlocked = (session: ChatSession) =>
+    missingFrom(session).length > 0 || unavailableSessionIds.has(session.id);
+  const missingParticipants = activeChatSession ? missingFrom(activeChatSession) : [];
+  const chatUnavailable = !!activeChatSession && isBlocked(activeChatSession);
 
   useEffect(() => {
-    loadInitialData();
+    const controller = new AbortController();
+    loadInitialData(controller.signal);
+    return () => {
+      controller.abort();
+      // A later check would run in the session or tenant that comes next.
+      lostTurnsRef.current.clear();
+    };
   }, []);
 
-  async function loadInitialData() {
+  useEffect(() => {
+    const query = window.matchMedia(WIDE_SCREEN_QUERY);
+    const onChange = () => setShowMemoryInspector(query.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    setPoolOpen(false);
+    setChatListOpen(false);
+  }, [activeTab]);
+
+  async function reportFailure(res: Response, fallback: string) {
+    const { message } = await readApiError(res);
+    setNotice({ kind: 'error', text: `${fallback} ${message}` });
+  }
+
+  function reportError(err: unknown, fallback: string) {
+    // Aborted requests belong to a session, tenant or view the user has already left.
+    if (isAbortError(err)) return;
+    console.error(fallback, err);
+    setNotice({ kind: 'error', text: `${fallback} ${errorText(err)}` });
+  }
+
+  // The LLM is configured centrally; only callers allowed to override it may name a provider, model or key.
+  function llmOverrides() {
+    return canConfigureLlm
+      ? {
+          provider,
+          model: provider === 'Gemini' ? geminiModel : ollamaModel,
+          apiKeyOverride: apiKeyOverride || undefined,
+        }
+      : {};
+  }
+
+  /** Shows a persona in the Studio form, replacing whatever is in it. */
+  function openPersona(persona: PersonaCharacter) {
+    openedRef.current = { persona };
+    setEditingPersona(persona);
+  }
+
+  /** Returns null when a newer load has replaced this one, or without the permission to list personas. */
+  async function loadPersonas(signal?: AbortSignal): Promise<PersonaCharacter[] | null> {
+    if (!canReadPersonas) return null;
+    const seq = ++personasSeqRef.current;
+    personaLoadsRef.current++;
+    let list: PersonaCharacter[];
     try {
-      const [statusRes, catalogRes, personasRes] = await Promise.all([
-        fetch('/api/status'),
-        fetch('/api/factors/catalog'),
-        fetch('/api/personas'),
-      ]);
-
-      if (statusRes.ok) {
-        const st: SystemStatus = await statusRes.json();
-        setStatus(st);
-        if (st.defaultProvider === 'Gemini' || st.defaultProvider === 'Ollama') {
-          setProvider(st.defaultProvider);
-        }
-        if (st.ollamaDefaultModel) setOllamaModel(st.ollamaDefaultModel);
-        if (
-          st.ollamaAvailableModels &&
-          st.ollamaAvailableModels.length > 0 &&
-          !st.ollamaAvailableModels.includes(st.ollamaDefaultModel)
-        ) {
-          setOllamaModel(st.ollamaAvailableModels[0]);
-        }
-        if (st.geminiDefaultModel && !localStorage.getItem('personalab_gemini_model')) {
-          setGeminiModel(st.geminiDefaultModel);
-        }
-      }
-
-      if (catalogRes.ok) {
-        setCatalog(await catalogRes.json());
-      }
-
-      if (personasRes.ok) {
-        const list: PersonaCharacter[] = await personasRes.json();
-        setPersonas(list);
-        if (list.length > 0 && selectedPersonaIds.length === 0) {
-          setSelectedPersonaIds(list.map((p) => p.id!));
-          setEditingPersona(list[0]);
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load initial data:', err);
+      list = await apiJson<PersonaCharacter[]>('/api/personas', { signal });
+    } finally {
+      personaLoadsRef.current--;
     }
+    if (seq !== personasSeqRef.current) return null;
+    const visibleIds = new Set(list.map((p) => p.id));
+    setPersonas(list);
+    setPersonasLoaded(true);
+    setSelectedPersonaIds((prev) =>
+      prev.every((id) => visibleIds.has(id)) ? prev : prev.filter((id) => visibleIds.has(id))
+    );
+    // Keeps a chat blocked only while one of its personas is still missing.
+    setUnavailableSessionIds((prev) => {
+      const blocked = [...prev].filter((sessionId) =>
+        chatSessionsRef.current
+          .find((s) => s.id === sessionId)
+          ?.participantPersonaIds.some((id) => !visibleIds.has(id))
+      );
+      return blocked.length === prev.size ? prev : new Set(blocked);
+    });
+    // The Studio must not keep showing a package persona that has left the workspace.
+    const shown = editingPersonaRef.current;
+    if (shown.id && shown.isReadOnly !== false && !visibleIds.has(shown.id)) openPersona(firstPersonaToEdit(list));
+    return list;
+  }
+
+  function firstPersonaToEdit(list: PersonaCharacter[]): PersonaCharacter {
+    return list.find((p) => canEditPersona(hasPermission, p)) ?? list[0] ?? DEFAULT_NEW_PERSONA;
+  }
+
+  // Follow-up reload after an action that already succeeded: its failure must not look like the action failed.
+  async function refreshPersonas() {
+    try {
+      await loadPersonas();
+    } catch (err) {
+      reportError(err, 'Could not refresh the persona list.');
+    }
+  }
+
+  /** A manager may have switched packages meanwhile, which can block a chat or release it. */
+  async function recheckPersonas() {
+    // Without the list only the server can tell, so the next message has to find out.
+    if (!canReadPersonas) setUnavailableSessionIds(new Set());
+    else if (personaLoadsRef.current === 0) await refreshPersonas();
+  }
+
+  async function loadStatus(signal: AbortSignal) {
+    if (!canConfigureLlm) return;
+    let st: SystemStatus;
+    try {
+      st = await apiJson<SystemStatus>('/api/status', { signal });
+    } catch (err) {
+      if (!isAbortError(err)) setStatusFailed(true);
+      throw err;
+    }
+    setStatus(st);
+    if (st.defaultProvider === 'Gemini' || st.defaultProvider === 'Ollama') {
+      setProvider(st.defaultProvider);
+    }
+    if (st.ollamaDefaultModel) setOllamaModel(st.ollamaDefaultModel);
+    if (
+      st.ollamaAvailableModels &&
+      st.ollamaAvailableModels.length > 0 &&
+      (!st.ollamaDefaultModel || !st.ollamaAvailableModels.includes(st.ollamaDefaultModel))
+    ) {
+      setOllamaModel(st.ollamaAvailableModels[0]);
+    }
+    if (st.geminiDefaultModel && !localStorage.getItem('personalab_gemini_model')) {
+      setGeminiModel(st.geminiDefaultModel);
+    }
+  }
+
+  async function loadCatalog(signal: AbortSignal) {
+    if (!canWritePersonas) return;
+    setCatalog(await apiJson<FactorCatalog>('/api/factors/catalog', { signal }));
+  }
+
+  async function loadInitialPersonas(signal: AbortSignal) {
+    const list = await loadPersonas(signal);
+    if (!list || list.length === 0) return;
+    setSelectedPersonaIds((prev) => (prev.length === 0 ? list.map((p) => p.id!) : prev));
+    if (editingPersonaRef.current === DEFAULT_NEW_PERSONA) openPersona(firstPersonaToEdit(list));
+  }
+
+  async function loadInitialData(signal: AbortSignal) {
+    // Independent loads: one failure must not discard the others.
+    const results = await Promise.allSettled([
+      loadStatus(signal),
+      loadCatalog(signal),
+      loadInitialPersonas(signal),
+    ]);
+    const failed = results.find((r) => r.status === 'rejected' && !isAbortError(r.reason));
+    if (failed?.status === 'rejected') reportError(failed.reason, 'Could not load all workspace data.');
   }
 
   // Load lightweight session list and the latest 10 messages of the active chat when entering Chat tab
   useEffect(() => {
     if (activeTab !== 'chat') return;
     enterChatPage();
+    recheckPersonas();
   }, [activeTab]);
 
   // Synchronously position scroll container before browser paint:
@@ -287,16 +536,21 @@ export function App() {
   // Live preview compilation (only active while in the Studio tab)
   useEffect(() => {
     if (activeTab !== 'studio') return;
+    // A read-only persona already carries its compiled prompt.
+    if (!canInspectPersonas || !canEditCurrent) return;
 
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('/api/personas/preview-compile', {
+        const res = await apiFetch('/api/personas/preview-compile', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(editingPersona),
+          body: editingPersona,
+          signal: controller.signal,
         });
         if (res.ok) {
           const compiled: PersonaCharacter = await res.json();
+          // The form has moved on: this result may belong to another persona.
+          if (controller.signal.aborted) return;
           setEditingPersona((prev) => ({
             ...prev,
             synthesizedProfile: compiled.synthesizedProfile,
@@ -307,9 +561,14 @@ export function App() {
         // ignore preview error
       }
     }, 250);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [
     activeTab,
+    canInspectPersonas,
+    canEditCurrent,
     editingPersona.name,
     editingPersona.avatarEmoji,
     editingPersona.demographics,
@@ -318,6 +577,20 @@ export function App() {
     editingPersona.valuesAndInterests,
     editingPersona.customFactors,
   ]);
+
+  // Reloaded on every visit, because packages are edited in another tab of this page.
+  useEffect(() => {
+    if (activeTab !== 'studio' || !picksPackages) return;
+    const controller = new AbortController();
+    apiJson<PersonaPackage[]>('/api/packages', { signal: controller.signal })
+      .then(setPackages)
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        setPackages(undefined);
+        reportError(err, 'Could not load the packages.');
+      });
+    return () => controller.abort();
+  }, [activeTab, picksPackages]);
 
   function toggleSelectPersona(id: string) {
     setSelectedPersonaIds((prev) =>
@@ -331,25 +604,26 @@ export function App() {
 
     setArenaLoading(true);
     try {
-      const res = await fetch('/api/arena/ask', {
+      const res = await apiFetch('/api/arena/ask', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           personaIds: selectedPersonaIds,
           question,
           options,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
         const data: ArenaAskResponse = await res.json();
         setArenaResponse(data);
+      } else {
+        await reportFailure(res, 'Could not get answers.');
+        // A selected persona has left the workspace since the list was loaded.
+        if (res.status === 404) await refreshPersonas();
       }
     } catch (err) {
-      console.error('Arena request failed:', err);
+      reportError(err, 'Could not get answers.');
     } finally {
       setArenaLoading(false);
     }
@@ -363,17 +637,14 @@ export function App() {
 
     setRetryingPersonaIds((prev) => (prev.includes(personaId) ? prev : [...prev, personaId]));
     try {
-      const res = await fetch('/api/arena/ask', {
+      const res = await apiFetch('/api/arena/ask', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           personaIds: [personaId],
           question: activeQuestion,
           options: activeOptions,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
@@ -391,62 +662,118 @@ export function App() {
               : prev
           );
         }
+      } else {
+        await reportFailure(res, 'Could not retry this persona.');
       }
     } catch (err) {
-      console.error('Failed to retry persona:', err);
+      reportError(err, 'Could not retry this persona.');
     } finally {
       setRetryingPersonaIds((prev) => prev.filter((id) => id !== personaId));
     }
   }
 
   async function handleSavePersona() {
+    if (!canEditCurrent || savingPersonaRef.current) return;
     if (!editingPersona.name.trim()) {
       alert('Please enter a name for the persona.');
       return;
     }
 
+    const sent = editingPersona;
+    const opened = openedRef.current;
+    savingPersonaRef.current = true;
     setSavingPersona(true);
     setSaveMessage(null);
     try {
-      const res = await fetch('/api/personas', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editingPersona),
-      });
+      const res = await apiFetch('/api/personas', { method: 'POST', body: sent });
 
       if (res.ok) {
         const saved: PersonaCharacter = await res.json();
-        setEditingPersona(saved);
-
-        const listRes = await fetch('/api/personas');
-        if (listRes.ok) {
-          const list: PersonaCharacter[] = await listRes.json();
-          setPersonas(list);
-          if (saved.id && !selectedPersonaIds.includes(saved.id)) {
-            setSelectedPersonaIds((prev) => [...prev, saved.id!]);
+        const stillOpen = openedRef.current === opened;
+        const reopenedAs = openedRef.current.persona;
+        setEditingPersona((prev) => {
+          if (stillOpen) {
+            if (hasSameInput(prev, sent)) return saved;
+            // Edited while saving: keep the edits, but take the id, so that the next save updates this persona.
+            const { id, scope, isReadOnly, createdAtUtc, updatedAtUtc } = saved;
+            return { ...prev, id, scope, isReadOnly, createdAtUtc, updatedAtUtc };
           }
+          // Closed and opened again from the old list: without edits it has to show what was saved.
+          return prev.id === saved.id && hasSameInput(prev, reopenedAs) ? saved : prev;
+        });
+
+        await refreshPersonas();
+        if (saved.id) {
+          const savedId = saved.id;
+          setSelectedPersonaIds((prev) => (prev.includes(savedId) ? prev : [...prev, savedId]));
         }
-        setSaveMessage('Persona DNA and Markdown System Prompt saved successfully!');
+        setSaveMessage(
+          stillOpen
+            ? 'Persona saved successfully!'
+            : `${saved.name} was saved successfully!`
+        );
         setTimeout(() => setSaveMessage(null), 3500);
+      } else {
+        await reportFailure(res, 'Could not save the persona.');
       }
+    } catch (err) {
+      reportError(err, 'Could not save the persona.');
     } finally {
+      savingPersonaRef.current = false;
       setSavingPersona(false);
     }
   }
 
-  async function handleDeletePersona(id: string) {
-    const res = await fetch(`/api/personas/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      const updated = personas.filter((p) => p.id !== id);
-      setPersonas(updated);
-      setSelectedPersonaIds((prev) => prev.filter((x) => x !== id));
+  async function handleClonePersona(id: string) {
+    if (cloningRef.current) return;
+    const opened = openedRef.current;
+    const shown = editingPersona;
+    cloningRef.current = true;
+    setCloningPersonaId(id);
+    try {
+      const clone = await apiJson<PersonaCharacter>(`/api/personas/${id}/clone`, { method: 'POST' });
+      await refreshPersonas();
+      const text = 'Cloned. This copy belongs to your workspace and starts without memories.';
+      // Another persona or new edits in the Studio by now: opening the copy would throw them away.
+      if (openedRef.current === opened && hasSameInput(editingPersonaRef.current, shown)) {
+        openPersona(clone);
+        setPoolOpen(false);
+        setActiveTab('studio');
+        setNotice({ kind: 'success', text });
+      } else {
+        setNotice({ kind: 'success', text: `${text} Open it from the Persona Pool.` });
+      }
+    } catch (err) {
+      reportError(err, 'Could not clone the persona.');
+    } finally {
+      cloningRef.current = false;
+      setCloningPersonaId(null);
     }
+  }
+
+  /** Throws when the server refuses; the confirmation dialog shows the reason. */
+  async function handleDeletePersona(id: string) {
+    await apiVoid(`/api/personas/${id}`, { method: 'DELETE' });
+    setPersonas((prev) => prev.filter((p) => p.id !== id));
+    setSelectedPersonaIds((prev) => prev.filter((x) => x !== id));
   }
 
   // ================= PERSONA CHAT (1-ON-1 & GROUP CHAT) HANDLERS =================
 
+  function updateChatDraft(sessionId: string, update: (prev: ChatDraft) => ChatDraft) {
+    setChatDrafts((prev) => ({ ...prev, [sessionId]: update(prev[sessionId] ?? EMPTY_CHAT_DRAFT) }));
+  }
+
+  function setChatInput(text: string) {
+    if (activeChatSession) updateChatDraft(activeChatSession.id, (prev) => ({ ...prev, text }));
+  }
+
+  function setReplyToMessage(replyTo: ChatMessage | null) {
+    if (activeChatSession) updateChatDraft(activeChatSession.id, (prev) => ({ ...prev, replyTo }));
+  }
+
   function toSessionSummary(sess: ChatSession): ChatSession {
-    const total = sess.totalMessagesCount ?? sess.contextMetrics?.totalMessageCount ?? sess.messages.length;
+    const total = messageCountOf(sess);
     return {
       ...sess,
       messages: [],
@@ -460,11 +787,7 @@ export function App() {
     };
   }
 
-  function mergeTurnIntoActiveSession(prev: ChatSession | null, data: ChatMessageTurnResponse): ChatSession {
-    if (!prev || prev.id !== data.session.id) {
-      return data.session;
-    }
-
+  function mergeTurnIntoActiveSession(prev: ChatSession, data: ChatMessageTurnResponse): ChatSession {
     const existingIds = new Set(prev.messages.map((m) => m.id));
     const freshValidMessages = (data.newMessages || []).filter(
       (m) => !m.hasError && !m.content?.startsWith('[LLM Connection Error') && !existingIds.has(m.id)
@@ -489,11 +812,35 @@ export function App() {
     };
   }
 
+  /** Applies a turn; a slow reply for a chat the user has left only updates the session list. */
+  function applyTurn(data: ChatMessageTurnResponse) {
+    if (deletedChatIdsRef.current.has(data.session.id)) return false;
+    const isActive = activeChatSessionRef.current?.id === data.session.id;
+    if (isActive) {
+      pendingScrollModeRef.current = 'smooth-bottom';
+      setActiveChatSession((prev) => {
+        if (!prev || prev.id !== data.session.id) return prev;
+        const next = mergeTurnIntoActiveSession(prev, data);
+        activeChatSessionRef.current = next;
+        return next;
+      });
+    }
+    setChatSessions((prev) => [
+      toSessionSummary(data.session),
+      ...prev.filter((s) => s.id !== data.session.id),
+    ]);
+    return isActive;
+  }
+
   async function enterChatPage() {
+    const loadSeq = chatLoadSeqRef.current;
     try {
-      const res = await fetch('/api/chat/sessions');
-      if (!res.ok) return;
-      const sessions: ChatSession[] = await res.json();
+      const res = await apiFetch('/api/chat/sessions');
+      if (!res.ok) {
+        await reportFailure(res, 'Could not load your chats.');
+        return;
+      }
+      const sessions = ((await res.json()) as ChatSession[]).filter((s) => !deletedChatIdsRef.current.has(s.id));
       setChatSessions(sessions);
 
       if (justCreatedSessionIdRef.current) {
@@ -501,6 +848,9 @@ export function App() {
         pendingScrollModeRef.current = 'instant-bottom';
         return;
       }
+
+      // The user opened a chat while the list was loading: keep that choice.
+      if (loadSeq !== chatLoadSeqRef.current) return;
 
       const currentId = activeChatSessionRef.current?.id;
       const targetId =
@@ -515,33 +865,54 @@ export function App() {
         setActiveChatSession(null);
       }
     } catch (err) {
-      console.error('Failed to load chat sessions:', err);
+      reportError(err, 'Could not load your chats.');
     }
   }
 
+  function messageCountOf(sess: ChatSession): number {
+    return sess.totalMessagesCount ?? sess.contextMetrics?.totalMessageCount ?? sess.messages.length;
+  }
+
+  function showChatSession(detail: ChatSession) {
+    pendingScrollModeRef.current = 'instant-bottom';
+    activeChatSessionRef.current = detail;
+    setActiveChatSession(detail);
+    updateSessionSummary(detail);
+  }
+
+  function updateSessionSummary(detail: ChatSession) {
+    setChatSessions((prev) =>
+      prev.some((s) => s.id === detail.id)
+        ? prev.map((s) => (s.id === detail.id ? toSessionSummary(detail) : s))
+        : [toSessionSummary(detail), ...prev]
+    );
+  }
+
   async function loadChatSessionLatest(sessionId: string) {
+    const loadSeq = ++chatLoadSeqRef.current;
+    pendingChatIdRef.current = sessionId;
     loadingOlderMessagesRef.current = false;
     setLoadingOlderMessages(false);
     prependScrollSnapshotRef.current = null;
     setLoadingChatSession(true);
 
     try {
-      const res = await fetch(`/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE}`);
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE}`);
+      if (loadSeq !== chatLoadSeqRef.current) return;
       if (res.ok) {
         const detail: ChatSession = await res.json();
-        pendingScrollModeRef.current = 'instant-bottom';
-        activeChatSessionRef.current = detail;
-        setActiveChatSession(detail);
-        setChatSessions((prev) =>
-          prev.some((s) => s.id === detail.id)
-            ? prev.map((s) => (s.id === detail.id ? toSessionSummary(detail) : s))
-            : [toSessionSummary(detail), ...prev]
-        );
+        if (loadSeq !== chatLoadSeqRef.current) return;
+        showChatSession(detail);
+      } else {
+        await reportFailure(res, 'Could not open the chat.');
       }
     } catch (err) {
-      console.error('Failed to load chat session:', err);
+      if (loadSeq === chatLoadSeqRef.current) reportError(err, 'Could not open the chat.');
     } finally {
-      setLoadingChatSession(false);
+      if (loadSeq === chatLoadSeqRef.current) {
+        pendingChatIdRef.current = null;
+        setLoadingChatSession(false);
+      }
     }
   }
 
@@ -570,7 +941,7 @@ export function App() {
         params.set('beforeMessageId', oldestMsgId);
       }
 
-      const res = await fetch(`/api/chat/sessions/${sessionId}/messages?${params.toString()}`);
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/messages?${params.toString()}`);
       if (res.ok) {
         const page: ChatMessagesPageResponse = await res.json();
         if (activeChatSessionRef.current?.id !== sessionId) {
@@ -605,7 +976,7 @@ export function App() {
         });
       }
     } catch (err) {
-      console.error('Failed to load older chat messages:', err);
+      if (!isAbortError(err)) console.error('Failed to load older chat messages:', err);
     } finally {
       loadingOlderMessagesRef.current = false;
       setLoadingOlderMessages(false);
@@ -628,16 +999,19 @@ export function App() {
       alert('Please select at least one persona from the left sidebar to start a chat.');
       return;
     }
+    if (startingChatRef.current) return;
 
+    startingChatRef.current = true;
+    setStartingChat(true);
     try {
-      const res = await fetch('/api/chat/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ personaIds: ids }),
-      });
+      const res = await apiFetch('/api/chat/sessions', { method: 'POST', body: { personaIds: ids } });
 
       if (res.ok) {
         const created: ChatSession = await res.json();
+        // A chat that is still loading must not replace the new one.
+        chatLoadSeqRef.current++;
+        pendingChatIdRef.current = null;
+        setLoadingChatSession(false);
         justCreatedSessionIdRef.current = created.id;
         pendingScrollModeRef.current = 'instant-bottom';
         activeChatSessionRef.current = created;
@@ -647,100 +1021,212 @@ export function App() {
         ]);
         setActiveChatSession(created);
         setTargetResponderIds([]);
-        setReplyToMessage(null);
         setRecentMemoryBanner([]);
+        setPoolOpen(false);
+        setChatListOpen(false);
         setActiveTab('chat');
+      } else {
+        await reportFailure(res, 'Could not start the chat.');
+        if (res.status === 404) await refreshPersonas();
       }
     } catch (err) {
-      console.error('Failed to start chat session:', err);
+      reportError(err, 'Could not start the chat.');
+    } finally {
+      startingChatRef.current = false;
+      setStartingChat(false);
     }
+  }
+
+  /** For notices: the user may be looking at another chat or tab by now. */
+  function chatName(sessionId: string): string {
+    const title = chatSessionsRef.current.find((s) => s.id === sessionId)?.title;
+    return title ? `"${title.length > 60 ? `${title.slice(0, 60)}…` : title}"` : 'The chat';
+  }
+
+  /** Handles the answers after which the chat itself needs attention; false leaves the error to the caller. */
+  async function handleChatRejection(error: ApiError, sessionId: string, outcome: string): Promise<boolean> {
+    // The user has deleted this chat meanwhile, so there is nothing left to report.
+    if (deletedChatIdsRef.current.has(sessionId)) return true;
+    if (error.status !== 409) return false;
+    if (error.code === 'persona_unavailable') {
+      setUnavailableSessionIds((prev) => new Set(prev).add(sessionId));
+      await refreshPersonas();
+      return true;
+    }
+    if (error.code === 'session_conflict') {
+      setNotice({ kind: 'error', chatId: sessionId, text: `${chatName(sessionId)} was changed by another request at the same time. ${outcome}` });
+      // Another chat the user has opened meanwhile stays open; this one is loaded fresh when it is opened again.
+      const shownId = pendingChatIdRef.current ?? activeChatSessionRef.current?.id;
+      if (shownId === sessionId) await loadChatSessionLatest(sessionId);
+      return true;
+    }
+    return false;
+  }
+
+  /** For a new message in the chat: what was said about the previous one would invite sending it twice. */
+  function forgetLastTurnProblem(sessionId: string) {
+    lostTurnsRef.current.delete(sessionId);
+    setNotice((prev) => (prev?.chatId === sessionId ? null : prev));
+  }
+
+  function showChatFailure(title: string, err: unknown) {
+    setChatToastWarnings([
+      {
+        personaId: 'system',
+        personaName: title,
+        avatarEmoji: '⚠️',
+        provider,
+        model: provider === 'Gemini' ? geminiModel : ollamaModel,
+        errorMessage: errorText(err),
+      },
+    ]);
+  }
+
+  /** Looks once for a turn whose answer got lost and shows the chat as it is on the server. Never sends anything again. */
+  async function findLostTurn(turn: LostTurn): Promise<'stored' | 'missing' | 'unknown' | 'dropped'> {
+    const { sessionId } = turn;
+    const isDropped = () => lostTurnsRef.current.get(sessionId) !== turn || deletedChatIdsRef.current.has(sessionId);
+    try {
+      // The user's message comes first in a turn, followed by one reply per persona.
+      const participants = chatSessionsRef.current.find((s) => s.id === sessionId)?.participants.length ?? 0;
+      const detail = await apiJson<ChatSession>(
+        `/api/chat/sessions/${sessionId}?limit=${CHAT_MESSAGES_PAGE_SIZE + participants}`,
+        { signal: AbortSignal.timeout(LOST_TURN_CHECK_TIMEOUT_MS) }
+      );
+      if (isDropped()) return 'dropped';
+
+      const startIndex = detail.messagesStartIndex ?? 0;
+      const stored = detail.messages.some((m, i) => startIndex + i >= turn.countBefore && turn.isPartOfTurn(m));
+      const shown = activeChatSessionRef.current;
+      if (shown?.id === sessionId && pendingChatIdRef.current === null) {
+        if (messageCountOf(detail) !== messageCountOf(shown)) showChatSession(detail);
+      } else {
+        updateSessionSummary(detail);
+      }
+      if (!stored) return 'missing';
+
+      lostTurnsRef.current.delete(sessionId);
+      turn.onStored?.();
+      await refreshPersonas(); // the turn may have added memories
+      return 'stored';
+    } catch (err) {
+      return isAbortError(err) || isDropped() ? 'dropped' : 'unknown';
+    }
+  }
+
+  /** Resolves after the first look; the later ones run in the background. */
+  async function trackLostTurn(turn: LostTurn) {
+    const { sessionId, texts } = turn;
+    if (deletedChatIdsRef.current.has(sessionId)) return;
+    lostTurnsRef.current.set(sessionId, turn);
+    const say = (kind: Notice['kind'], text: string) =>
+      setNotice({ kind, chatId: sessionId, text: `The server did not answer (${chatName(sessionId)}). ${text}` });
+
+    say('error', texts.checking);
+    const first = await findLostTurn(turn);
+    if (first === 'dropped') return;
+    say(first === 'stored' ? 'success' : 'error', texts[first]);
+    if (first === 'stored') return;
+
+    void (async () => {
+      for (const delay of LOST_TURN_RECHECK_DELAYS_MS) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (lostTurnsRef.current.get(sessionId) !== turn) return;
+        const result = await findLostTurn(turn);
+        if (result === 'stored') say('success', texts.stored);
+        if (result === 'stored' || result === 'dropped') return;
+      }
+      if (lostTurnsRef.current.get(sessionId) === turn) lostTurnsRef.current.delete(sessionId);
+    })();
   }
 
   async function handleSendChatMessage(e?: React.FormEvent) {
     if (e) e.preventDefault();
-    if (!activeChatSession || chatSending) return;
+    if (!activeChatSession || chatSending || chatUnavailable) return;
     if (!chatInput.trim() && !replyToMessage) return;
 
+    const sessionId = activeChatSession.id;
     const messageContent = chatInput.trim();
     const previousReplyTarget = replyToMessage;
     const targetMsgId = replyToMessage?.id;
-    setChatInput('');
-    setReplyToMessage(null);
+    const countBefore = messageCountOf(activeChatSession);
+    forgetLastTurnProblem(sessionId);
+    // Goes back to the chat it was written in, whichever chat is open by then; newer content wins.
+    const restoreDraft = () =>
+      updateChatDraft(sessionId, (prev) => ({
+        text: prev.text || messageContent,
+        replyTo: prev.replyTo ?? previousReplyTarget,
+      }));
+    updateChatDraft(sessionId, () => EMPTY_CHAT_DRAFT);
     setChatSending(true);
     setRecentMemoryBanner([]);
     setChatToastWarnings([]);
 
     try {
-      const res = await fetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           content: messageContent,
           replyToMessageId: targetMsgId,
           targetPersonaIds: targetResponderIds.length > 0 ? targetResponderIds : undefined,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
         const data: ChatMessageTurnResponse = await res.json();
-        pendingScrollModeRef.current = 'smooth-bottom';
-        setActiveChatSession((prev) => {
-          const next = mergeTurnIntoActiveSession(prev, data);
-          activeChatSessionRef.current = next;
-          return next;
-        });
-        setChatSessions((prev) => [
-          toSessionSummary(data.session),
-          ...prev.filter((s) => s.id !== data.session.id),
-        ]);
+        const isActive = applyTurn(data);
 
-        if (data.errors && data.errors.length > 0) {
+        if (data.errors && data.errors.length > 0 && !deletedChatIdsRef.current.has(sessionId)) {
           setChatToastWarnings(data.errors);
           // If no persona succeeded, restore the user's draft so they can retry immediately
           if (!data.newMessages || data.newMessages.length === 0) {
-            setChatInput(messageContent);
-            setReplyToMessage(previousReplyTarget);
+            restoreDraft();
           }
         }
 
         if (data.newlyLearnedFacts && data.newlyLearnedFacts.length > 0) {
-          setRecentMemoryBanner(data.newlyLearnedFacts);
-          const personasRes = await fetch('/api/personas');
-          if (personasRes.ok) {
-            setPersonas(await personasRes.json());
-          }
+          if (isActive) setRecentMemoryBanner(data.newlyLearnedFacts);
+          await refreshPersonas();
         }
       } else {
-        setChatInput(messageContent);
-        setReplyToMessage(previousReplyTarget);
-        setChatToastWarnings([
-          {
-            personaId: 'system',
-            personaName: 'LLM Service',
-            avatarEmoji: '⚠️',
-            provider,
-            model: provider === 'Gemini' ? geminiModel : ollamaModel,
-            errorMessage: `Request failed (HTTP ${res.status}). Please check your LLM provider settings.`,
-          },
-        ]);
+        throw await readApiError(res);
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       console.error('Failed to send chat message:', err);
-      setChatInput(messageContent);
-      setReplyToMessage(previousReplyTarget);
-      setChatToastWarnings([
-        {
-          personaId: 'system',
-          personaName: 'LLM Connection',
-          avatarEmoji: '⚠️',
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          errorMessage: 'Could not reach backend server or LLM service.',
-        },
-      ]);
+      restoreDraft();
+      if (isOutcomeUnknown(err)) {
+        await trackLostTurn({
+          sessionId,
+          countBefore,
+          isPartOfTurn: messageContent
+            ? (m) => m.role === 'user' && m.content === messageContent
+            : (m) => m.role !== 'user' && m.replyToMessageId === targetMsgId,
+          // Only the draft that was sent; anything typed since then stays.
+          onStored: () =>
+            updateChatDraft(sessionId, (prev) =>
+              prev.text.trim() === messageContent && prev.replyTo?.id === targetMsgId ? EMPTY_CHAT_DRAFT : prev
+            ),
+          texts: {
+            checking: 'Checking whether your message was saved…',
+            stored: 'Your message was saved all the same.',
+            missing:
+              'Your message is not in the chat yet, but it may still be on its way. The text is kept in the input box; check the chat before you send it again.',
+            unknown:
+              'Your message may have been saved or not. The text is kept in the input box; check the chat before you send it again.',
+          },
+        });
+        return;
+      }
+      const handled =
+        err instanceof ApiError &&
+        (await handleChatRejection(
+          err,
+          sessionId,
+          "Your message was not sent. The text is kept in that chat's input box."
+        ));
+      if (!handled) showChatFailure('Message not sent', err);
     } finally {
       setChatSending(false);
     }
@@ -750,89 +1236,82 @@ export function App() {
     targetMsg: ChatMessage,
     responderPersonaIds: string[]
   ) {
-    if (!activeChatSession || chatSending || responderPersonaIds.length === 0) return;
+    if (!activeChatSession || chatSending || chatUnavailable || responderPersonaIds.length === 0) return;
 
+    const sessionId = activeChatSession.id;
+    const countBefore = messageCountOf(activeChatSession);
+    forgetLastTurnProblem(sessionId);
     setChatSending(true);
     setRecentMemoryBanner([]);
     setChatToastWarnings([]);
 
     try {
-      const res = await fetch(`/api/chat/sessions/${activeChatSession.id}/messages`, {
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           content: '',
           replyToMessageId: targetMsg.id,
           targetPersonaIds: responderPersonaIds,
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+          ...llmOverrides(),
+        },
       });
 
       if (res.ok) {
         const data: ChatMessageTurnResponse = await res.json();
-        pendingScrollModeRef.current = 'smooth-bottom';
-        setActiveChatSession((prev) => {
-          const next = mergeTurnIntoActiveSession(prev, data);
-          activeChatSessionRef.current = next;
-          return next;
-        });
-        setChatSessions((prev) => [
-          toSessionSummary(data.session),
-          ...prev.filter((s) => s.id !== data.session.id),
-        ]);
+        const isActive = applyTurn(data);
 
-        if (data.errors && data.errors.length > 0) {
+        if (data.errors && data.errors.length > 0 && !deletedChatIdsRef.current.has(sessionId)) {
           setChatToastWarnings(data.errors);
         }
 
         if (data.newlyLearnedFacts && data.newlyLearnedFacts.length > 0) {
-          setRecentMemoryBanner(data.newlyLearnedFacts);
-          const personasRes = await fetch('/api/personas');
-          if (personasRes.ok) {
-            setPersonas(await personasRes.json());
-          }
+          if (isActive) setRecentMemoryBanner(data.newlyLearnedFacts);
+          await refreshPersonas();
         }
+      } else {
+        throw await readApiError(res);
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       console.error('Failed to trigger persona-to-persona reply:', err);
-      setChatToastWarnings([
-        {
-          personaId: 'system',
-          personaName: 'LLM Connection',
-          avatarEmoji: '⚠️',
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          errorMessage: 'Could not reach backend server or LLM service.',
-        },
-      ]);
+      if (isOutcomeUnknown(err)) {
+        await trackLostTurn({
+          sessionId,
+          countBefore,
+          isPartOfTurn: (m) => m.role !== 'user' && m.replyToMessageId === targetMsg.id,
+          texts: {
+            checking: 'Checking whether the reply was saved…',
+            stored: 'The reply was saved all the same.',
+            missing: 'The reply is not in the chat yet, but it may still be on its way. Check the chat before you ask again.',
+            unknown: 'The reply may have been saved or not. Check the chat before you ask again.',
+          },
+        });
+        return;
+      }
+      const handled =
+        err instanceof ApiError &&
+        (await handleChatRejection(err, sessionId, 'No reply was requested. Please try again.'));
+      if (!handled) showChatFailure('No reply received', err);
     } finally {
       setChatSending(false);
     }
   }
 
   async function handleCompactSession() {
-    if (!activeChatSession || compactingMemory) return;
+    if (!activeChatSession || compactingMemory || chatUnavailable) return;
+    const sessionId = activeChatSession.id;
     setCompactingMemory(true);
     try {
-      const res = await fetch(`/api/chat/sessions/${activeChatSession.id}/compact`, {
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}/compact`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider,
-          model: provider === 'Gemini' ? geminiModel : ollamaModel,
-          apiKeyOverride: apiKeyOverride || undefined,
-        }),
+        body: llmOverrides(),
       });
 
       if (res.ok) {
         const updated: ChatSession = await res.json();
         setActiveChatSession((prev) => {
-          if (!prev || prev.id !== updated.id) {
-            activeChatSessionRef.current = updated;
-            return updated;
-          }
+          // The user moved to another chat meanwhile: only the session list below changes.
+          if (!prev || prev.id !== updated.id) return prev;
           const next: ChatSession = {
             ...updated,
             messages: prev.messages,
@@ -846,9 +1325,13 @@ export function App() {
         setChatSessions((prev) =>
           prev.map((s) => (s.id === updated.id ? toSessionSummary(updated) : s))
         );
+      } else {
+        const error = await readApiError(res);
+        const handled = await handleChatRejection(error, sessionId, 'The memory was not compacted. Please try again.');
+        if (!handled) reportError(error, 'Could not compact the chat memory.');
       }
     } catch (err) {
-      console.error('Failed to compact session memory:', err);
+      reportError(err, 'Could not compact the chat memory.');
     } finally {
       setCompactingMemory(false);
     }
@@ -856,30 +1339,38 @@ export function App() {
 
   async function handleDeleteChatSession(sessionId: string) {
     try {
-      const res = await fetch(`/api/chat/sessions/${sessionId}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/chat/sessions/${sessionId}`, { method: 'DELETE' });
       if (res.ok) {
-        const remaining = chatSessions.filter((s) => s.id !== sessionId);
-        setChatSessions(remaining);
-        if (activeChatSession?.id === sessionId) {
+        deletedChatIdsRef.current.add(sessionId);
+        // Read the refs: the user may have opened another chat while the request was running.
+        const remaining = chatSessionsRef.current.filter((s) => s.id !== sessionId);
+        setChatSessions((prev) => prev.filter((s) => s.id !== sessionId));
+        const shownId = pendingChatIdRef.current ?? activeChatSessionRef.current?.id;
+        if (shownId === sessionId) {
           if (remaining.length > 0) {
             await loadChatSessionLatest(remaining[0].id);
           } else {
+            // Also drops a load of the deleted chat that is still running.
+            chatLoadSeqRef.current++;
+            pendingChatIdRef.current = null;
+            setLoadingChatSession(false);
             activeChatSessionRef.current = null;
             setActiveChatSession(null);
           }
         }
+      } else {
+        await reportFailure(res, 'Could not delete the chat.');
       }
     } catch (err) {
-      console.error('Failed to delete chat session:', err);
+      reportError(err, 'Could not delete the chat.');
     }
   }
 
   async function handleDeletePersonaMemoryFact(personaId: string, factId: string) {
     try {
-      const res = await fetch(`/api/personas/${personaId}/memories/${factId}`, {
-        method: 'DELETE',
-      });
-      if (res.ok) {
+      const res = await apiFetch(`/api/personas/${personaId}/memories/${factId}`, { method: 'DELETE' });
+      // 404: a teammate has already deleted it.
+      if (res.ok || res.status === 404) {
         setPersonas((prev) =>
           prev.map((p) =>
             p.id === personaId
@@ -890,9 +1381,11 @@ export function App() {
               : p
           )
         );
+      } else {
+        await reportFailure(res, 'Could not delete the memory.');
       }
     } catch (err) {
-      console.error('Failed to delete persona memory fact:', err);
+      reportError(err, 'Could not delete the memory.');
     }
   }
 
@@ -961,9 +1454,10 @@ export function App() {
   }
 
   return (
-    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
+    // The minimum height lets the page scroll on short screens (a phone in landscape) instead of hiding the composer.
+    <div className="h-dvh min-h-[34rem] overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
       {/* TOP HEADER */}
-      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-30 px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-30 px-6 max-sm:px-4 py-3.5 max-sm:py-2.5 flex flex-wrap items-center justify-between gap-4 max-sm:gap-2.5">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center shadow-lg shadow-indigo-500/20">
             <Brain className="w-6 h-6 text-white" />
@@ -971,122 +1465,156 @@ export function App() {
           <div>
             <h1 className="text-lg font-bold tracking-tight flex items-center gap-2">
               PersonaLab
-              <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                Hybrid JSON + MD Engine
-              </span>
+              {canInspectPersonas && (
+                <span className="max-sm:hidden text-xs font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  Hybrid JSON + MD Engine
+                </span>
+              )}
             </h1>
-            <p className="text-xs text-slate-400">
-              Synthetic Persona Builder & Multi-Agent Decision Arena (.NET + MongoDB)
+            <p className="max-sm:hidden text-xs text-slate-400">
+              Synthetic Persona Builder & Multi-Agent Decision Arena{canInspectPersonas && ' (.NET + MongoDB)'}
             </p>
           </div>
         </div>
 
         {/* CENTER: TAB SWITCHER */}
-        <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800">
-          <button
-            onClick={() => setActiveTab('dashboard')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'dashboard'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <LayoutDashboard className="w-4 h-4" />
-            Dashboard
-          </button>
-          <button
-            onClick={() => setActiveTab('arena')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'arena'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Sparkles className="w-4 h-4" />
-            Multi-Persona Arena
-          </button>
-          <button
-            onClick={() => setActiveTab('chat')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'chat'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4" />
-            Persona Chat (1:1 & Group)
-          </button>
-          <button
-            onClick={() => setActiveTab('studio')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition ${
-              activeTab === 'studio'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Sliders className="w-4 h-4" />
-            Persona Studio (DNA + MD)
-          </button>
+        <div
+          className={`flex items-center max-w-full overflow-x-auto bg-slate-950 p-1 rounded-xl border border-slate-800 ${
+            // With the operator controls the header needs two rows; the tabs take the second one.
+            canConfigureLlm ? 'order-last min-[2300px]:order-none' : 'max-sm:order-last'
+          }`}
+        >
+          {tabs.map((tab) => (
+            <button
+              key={tab}
+              onClick={() => setActiveTab(tab)}
+              className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition ${
+                activeTab === tab ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {TABS[tab].icon}
+              {TABS[tab].label}
+            </button>
+          ))}
         </div>
 
         {/* RIGHT: STATUS & LLM ENGINE SELECTOR */}
-        <div className="flex items-center gap-3">
-          {/* MongoDB Status Badge */}
-          <div
-            title={
-              status?.mongoConnected
-                ? `Connected to MongoDB (${status.databaseName})`
-                : 'Waiting for MongoDB connection; using local JSON fallback store'
-            }
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
-              status?.mongoConnected
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-            }`}
-          >
-            <Database className="w-3.5 h-3.5" />
-            {status?.mongoConnected ? 'MongoDB Active' : 'Local JSON Fallback'}
-          </div>
+        <div className="flex max-xl:flex-wrap items-center max-xl:justify-end gap-3 max-w-full max-xl:ml-auto">
+          {/* Infrastructure state and the LLM choice are for the platform operator only. */}
+          {canConfigureLlm && (
+            <>
+              {/* MongoDB Status Badge */}
+              <div
+                title={
+                  status?.mongoConnected
+                    ? `Connected to MongoDB${status.databaseName ? ` (${status.databaseName})` : ''}`
+                    : status
+                    ? 'MongoDB unavailable'
+                    : statusFailed
+                    ? 'The server did not report the database state'
+                    : 'Waiting for the server'
+                }
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
+                  status?.mongoConnected
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : status
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                    : 'bg-slate-800/60 border-slate-700 text-slate-400'
+                }`}
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span className="max-sm:sr-only">
+                  {status?.mongoConnected
+                    ? 'MongoDB Active'
+                    : status
+                    ? 'Database Offline'
+                    : statusFailed
+                    ? 'Database Unknown'
+                    : 'Checking Database…'}
+                </span>
+              </div>
 
-          {/* LLM Provider Selector */}
-          <div className="flex items-center bg-slate-950 rounded-lg border border-slate-800 p-1 text-xs">
-            <button
-              onClick={() => setProvider('Gemini')}
-              className={`px-2.5 py-1 rounded-md font-medium transition ${
-                provider === 'Gemini'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Google Gemini
-            </button>
-            <button
-              onClick={() => setProvider('Ollama')}
-              className={`px-2.5 py-1 rounded-md font-medium transition ${
-                provider === 'Ollama'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Local Ollama
-            </button>
-          </div>
+              {/* LLM Provider Selector */}
+              <div className="flex items-center bg-slate-950 rounded-lg border border-slate-800 p-1 text-xs">
+                <button
+                  onClick={() => setProvider('Gemini')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition ${
+                    provider === 'Gemini'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Google Gemini
+                </button>
+                <button
+                  onClick={() => setProvider('Ollama')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition ${
+                    provider === 'Ollama'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Local Ollama
+                </button>
+              </div>
 
-          <button
-            onClick={() => setShowSettingsModal(true)}
-            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
-            title="LLM Model & API Key Settings"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+              <button
+                onClick={() => setShowSettingsModal(true)}
+                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
+                title="LLM Model & API Key Settings"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            </>
+          )}
+
+          <TenantSwitcher />
+          <UserMenu />
         </div>
       </header>
 
+      {/* SMALL SCREENS: OPEN THE PERSONA POOL AND THE CHAT LIST */}
+      {hasPersonaPool && (
+        <div className="lg:hidden shrink-0 flex gap-2 px-4 py-2 border-b border-slate-800 bg-slate-900/60">
+          <button
+            type="button"
+            aria-expanded={poolOpen}
+            onClick={() => setPoolOpen((prev) => !prev)}
+            className={panelToggleClass(poolOpen)}
+          >
+            <Users className="w-3.5 h-3.5" />
+            {activeTab === 'studio' ? 'Personas' : `Personas (${selectedPersonaIds.length} selected)`}
+          </button>
+          {activeTab === 'chat' && (
+            <button
+              type="button"
+              aria-expanded={chatListOpen}
+              onClick={() => {
+                setPoolOpen(false);
+                setChatListOpen((prev) => !prev);
+              }}
+              className={`md:hidden ${panelToggleClass(chatListOpen)}`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Chats ({chatSessions.length})
+            </button>
+          )}
+        </div>
+      )}
+
       {/* MAIN CONTENT */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {poolOpen && (
+          <div className="lg:hidden absolute inset-0 z-10 bg-black/60" onClick={() => setPoolOpen(false)} />
+        )}
+
         {/* LEFT SIDEBAR: PERSONA POOL */}
-        {activeTab !== 'dashboard' && (
-        <aside className="w-80 min-h-0 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0">
+        {hasPersonaPool && (
+        <aside
+          className={`${
+            poolOpen ? 'flex' : 'hidden lg:flex'
+          } flex-col shrink-0 w-80 max-w-[88%] min-h-0 max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-20 border-r border-slate-800 bg-slate-900 lg:bg-slate-900/40 wrap-anywhere`}
+        >
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4 text-indigo-400" />
@@ -1094,20 +1622,23 @@ export function App() {
                 Persona Pool ({labelFilter ? `${personas.filter((p) => p.labels?.includes(labelFilter)).length}/` : ''}{personas.length})
               </span>
             </div>
-            <button
-              onClick={() => {
-                setEditingPersona({
-                  ...DEFAULT_NEW_PERSONA,
-                  id: undefined,
-                  name: 'New Persona',
-                });
-                setActiveTab('studio');
-              }}
-              className="flex items-center gap-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1.5 rounded-lg font-medium transition"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              New Persona
-            </button>
+            {canWritePersonas && (
+              <button
+                onClick={() => {
+                  openPersona({
+                    ...DEFAULT_NEW_PERSONA,
+                    id: undefined,
+                    name: 'New Persona',
+                  });
+                  setPoolOpen(false);
+                  setActiveTab('studio');
+                }}
+                className="flex items-center gap-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1.5 rounded-lg font-medium transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New Persona
+              </button>
+            )}
           </div>
 
           {Array.from(new Set(personas.flatMap((p) => p.labels ?? []))).length > 0 && (
@@ -1165,7 +1696,7 @@ export function App() {
               {activeTab === 'chat' && (
                 <button
                   onClick={() => handleStartChatSession()}
-                  disabled={selectedPersonaIds.length === 0}
+                  disabled={startingChat || selectedPersonaIds.length === 0}
                   className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white shadow transition"
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
@@ -1178,9 +1709,33 @@ export function App() {
           )}
 
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+            {!canReadPersonas && (
+              <p className="p-3 text-xs text-slate-500">Your account cannot list personas. Contact your workspace manager.</p>
+            )}
+            {personasLoaded && personas.length === 0 && (
+              <div className="p-3 space-y-2.5 text-xs text-slate-400">
+                {isPlatformContext ? (
+                  <p>No personas yet. Create the first one.</p>
+                ) : hasPermission('packages:toggle') ? (
+                  <>
+                    <p>No personas yet. Switch on a persona package to make its personas available to your workspace.</p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('tenant-admin')}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition"
+                    >
+                      Choose Packages
+                    </button>
+                  </>
+                ) : (
+                  <p>No personas are available yet. Ask your workspace manager.</p>
+                )}
+              </div>
+            )}
             {personas.filter((p) => !labelFilter || p.labels?.includes(labelFilter)).map((p) => {
               const isSelected = p.id ? selectedPersonaIds.includes(p.id) : false;
               const isEditing = activeTab === 'studio' && editingPersona.id === p.id;
+              const canEdit = canEditPersona(hasPermission, p);
               const memoryCount = p.memoryFacts?.length || 0;
               const secretCount = (p.memoryFacts || []).filter((f) => f.isConfidential).length;
 
@@ -1198,12 +1753,13 @@ export function App() {
                     if ((activeTab === 'arena' || activeTab === 'chat') && p.id) {
                       toggleSelectPersona(p.id);
                     } else {
-                      setEditingPersona(p);
+                      openPersona(p);
+                      setPoolOpen(false);
                     }
                   }}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
                       {(activeTab === 'arena' || activeTab === 'chat') && (
                         <div className="text-indigo-400">
                           {isSelected ? (
@@ -1214,7 +1770,7 @@ export function App() {
                         </div>
                       )}
                       <span className="text-2xl">{p.avatarEmoji}</span>
-                      <div>
+                      <div className="min-w-0">
                         <h3 className="font-semibold text-sm text-slate-100">{p.name}</h3>
                         <p className="text-xs text-slate-400 line-clamp-1">
                           {p.demographics.age}yo • {p.demographics.city}
@@ -1223,28 +1779,42 @@ export function App() {
                     </div>
 
                     <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                      {p.id && (
+                      {p.id && hasPermission('chat:use') && (
                         <button
                           onClick={() => handleStartChatSession([p.id!])}
+                          disabled={startingChat}
                           title={`Start 1-on-1 Chat with ${p.name}`}
-                          className="p-1.5 rounded-lg hover:bg-indigo-950/80 text-indigo-400 hover:text-indigo-200"
+                          className="p-1.5 rounded-lg disabled:opacity-40 hover:bg-indigo-950/80 text-indigo-400 hover:text-indigo-200"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
                         </button>
                       )}
-                      <button
-                        onClick={() => {
-                          setEditingPersona(p);
-                          setActiveTab('studio');
-                        }}
-                        title="Edit Persona Factors"
-                        className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                      {p.id && (
+                      {canWritePersonas && (
                         <button
-                          onClick={() => handleDeletePersona(p.id!)}
+                          onClick={() => {
+                            openPersona(p);
+                            setPoolOpen(false);
+                            setActiveTab('studio');
+                          }}
+                          title={canEdit ? 'Edit Persona Factors' : 'View package persona'}
+                          className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+                        >
+                          {canEdit ? <Edit3 className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                      {canClonePersona(hasPermission, p) && (
+                        <button
+                          onClick={() => handleClonePersona(p.id!)}
+                          disabled={cloningPersonaId !== null}
+                          title="Clone to an editable copy"
+                          className="p-1.5 rounded-lg hover:bg-slate-800 disabled:opacity-40 text-slate-400 hover:text-slate-200"
+                        >
+                          <CopyPlus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {p.id && canEdit && (
+                        <button
+                          onClick={() => setPersonaToDelete(p)}
                           title="Delete Persona"
                           className="p-1.5 rounded-lg hover:bg-red-950/60 text-slate-500 hover:text-red-400"
                         >
@@ -1257,6 +1827,7 @@ export function App() {
                   <p className="mt-2 text-xs text-slate-300 line-clamp-2">{p.summaryTagline}</p>
 
                   <div className="mt-2.5 flex flex-wrap gap-1">
+                    {canWritePersonas && !canEdit && <ReadOnlyBadge canClone={canClonePersona(hasPermission, p)} />}
                     {memoryCount > 0 && (
                       <span className="text-[10px] px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
                         <Brain className="w-2.5 h-2.5" />
@@ -1296,7 +1867,11 @@ export function App() {
 
         {/* RIGHT MAIN AREA */}
         <main className="flex-1 min-w-0 overflow-y-auto">
-          {activeTab === 'dashboard' ? (
+          {activeTab === null ? (
+            <div className="h-full flex items-center justify-center p-8 text-center text-sm text-slate-400">
+              Your account has no access to any area. Contact your workspace manager.
+            </div>
+          ) : activeTab === 'dashboard' ? (
             /* ================= DASHBOARD VIEW (default home) ================= */
             <Dashboard labelFilter={labelFilter} onLabelFilterChange={setLabelFilter} />
           ) : activeTab === 'arena' ? (
@@ -1359,7 +1934,7 @@ export function App() {
                       </span>
                     ))}
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex max-sm:flex-wrap gap-2">
                     <input
                       type="text"
                       value={newOptionInput}
@@ -1374,7 +1949,7 @@ export function App() {
                         }
                       }}
                       placeholder="Add an option (e.g., Technology news) and press Enter..."
-                      className="flex-1 rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                      className="flex-1 max-sm:basis-full min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
                     />
                     <button
                       type="button"
@@ -1400,20 +1975,25 @@ export function App() {
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
-                  <div className="text-xs text-slate-400 flex items-center gap-2">
+                <div className="flex max-sm:flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+                  <div className="text-xs text-slate-400 flex max-sm:flex-wrap items-center gap-2 min-w-0">
                     <Cpu className="w-4 h-4 text-indigo-400" />
-                    Active Engine:{' '}
-                    <strong className="text-slate-200">
-                      {provider} ({provider === 'Gemini' ? geminiModel : ollamaModel})
-                    </strong>
-                    <span>• Selected Personas: {selectedPersonaIds.length}</span>
+                    {canConfigureLlm && (
+                      <>
+                        Active Engine:{' '}
+                        <strong className="text-slate-200">
+                          {provider} ({provider === 'Gemini' ? geminiModel : ollamaModel})
+                        </strong>
+                        <span>•</span>
+                      </>
+                    )}
+                    <span>Selected Personas: {selectedPersonaIds.length}</span>
                   </div>
 
                   <button
                     type="submit"
                     disabled={arenaLoading || selectedPersonaIds.length === 0}
-                    className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition"
+                    className="shrink-0 flex items-center gap-2 px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition"
                   >
                     <Send className="w-4 h-4" />
                     {arenaLoading
@@ -1425,10 +2005,10 @@ export function App() {
 
               {/* RESULT CARDS */}
               {arenaResponse && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-base font-bold text-slate-200 flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-indigo-400" />
+                <div className="space-y-4 wrap-anywhere">
+                  <div className="flex max-md:flex-col md:items-center justify-between gap-x-4 gap-y-1">
+                    <h2 className="shrink-0 text-base font-bold text-slate-200 flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 shrink-0 text-indigo-400" />
                       Persona Responses & Inner Monologue Analysis
                     </h2>
                     <span className="text-xs text-slate-500">
@@ -1463,7 +2043,7 @@ export function App() {
                                   <p className="text-xs text-slate-400">{res.summaryTagline}</p>
                                 </div>
                               </div>
-                              {fullPersona && (
+                              {canInspectPersonas && fullPersona && (
                                 <button
                                   onClick={() => setInspectedPersona(fullPersona)}
                                   className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 shrink-0"
@@ -1501,7 +2081,7 @@ export function App() {
                                           : 'bg-slate-950 border border-slate-800 text-slate-400'
                                       }`}
                                     >
-                                      <span className="w-5 h-5 rounded-full bg-slate-900 flex items-center justify-center text-[11px] font-bold">
+                                      <span className="w-5 h-5 shrink-0 rounded-full bg-slate-900 flex items-center justify-center text-[11px] font-bold">
                                         {idx + 1}
                                       </span>
                                       <span>{item}</span>
@@ -1566,9 +2146,7 @@ export function App() {
                               </button>
                             )}
                             <div className="flex items-center justify-between text-[11px] text-slate-500">
-                              <span>
-                                {res.providerUsed} • {res.modelUsed}
-                              </span>
+                              <span>{[res.providerUsed, res.modelUsed].filter(Boolean).join(' • ')}</span>
                               <span>{res.durationMs} ms</span>
                             </div>
                           </div>
@@ -1581,9 +2159,13 @@ export function App() {
             </div>
           ) : activeTab === 'chat' ? (
             /* ================= PERSONA CHAT VIEW (1-ON-1 & GROUP + MEMORY INSPECTOR) ================= */
-            <div className="h-[calc(100vh-4.25rem)] flex overflow-hidden">
-              {/* 1. CHAT SESSIONS LIST COLUMN */}
-              <div className="w-72 border-r border-slate-800 bg-slate-900/30 flex flex-col shrink-0">
+            <div className="relative h-full flex overflow-hidden">
+              {/* 1. CHAT SESSIONS LIST COLUMN (covers the conversation on small screens) */}
+              <div
+                className={`${
+                  chatListOpen ? 'flex' : 'hidden md:flex'
+                } flex-col shrink-0 w-full md:w-72 max-md:absolute max-md:inset-0 max-md:z-10 border-r border-slate-800 bg-slate-950 md:bg-slate-900/30 wrap-anywhere`}
+              >
                 <div className="p-3.5 border-b border-slate-800 flex items-center justify-between">
                   <div>
                     <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
@@ -1596,7 +2178,7 @@ export function App() {
                   </div>
                   <button
                     onClick={() => handleStartChatSession()}
-                    disabled={selectedPersonaIds.length === 0}
+                    disabled={startingChat || selectedPersonaIds.length === 0}
                     title="Start new chat with selected personas from left pool"
                     className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1"
                   >
@@ -1627,9 +2209,10 @@ export function App() {
                           key={sess.id}
                           onClick={() => {
                             setTargetResponderIds([]);
-                            setReplyToMessage(null);
                             setRecentMemoryBanner([]);
+                            setChatListOpen(false);
                             loadChatSessionLatest(sess.id);
+                            if (isBlocked(sess)) recheckPersonas();
                           }}
                           className={`rounded-xl border p-3 cursor-pointer transition ${
                             isActive
@@ -1705,7 +2288,7 @@ export function App() {
               </div>
 
               {/* 2. CENTER CONVERSATION STREAM & COMPOSER */}
-              <div className="flex-1 flex flex-col bg-slate-950 overflow-hidden">
+              <div className="flex-1 min-w-0 flex flex-col bg-slate-950 overflow-hidden">
                 {!activeChatSession ? (
                   <div className="flex-1 flex flex-col items-center justify-center p-8 text-center max-w-lg mx-auto space-y-4">
                     <div className="w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -1717,11 +2300,11 @@ export function App() {
                     <p className="text-xs text-slate-400 leading-relaxed">
                       Select <strong>1 persona</strong> in the left Persona Pool for a private 1-on-1 conversation (where secrets you confide are stored as{' '}
                       <span className="text-amber-300 font-medium">🔒 Confidential 1:1 Memories</span>), or select{' '}
-                      <strong>multiple personas</strong> for a Group Chat where personas remember their past 1-on-1 memories with you without betraying your private secrets to other group members.
+                      <strong>multiple personas</strong> for a Group Chat where personas remember past 1-on-1 chats without revealing confidential memories to the other personas. Memories are shared with everyone in your workspace, so your teammates can see them.
                     </p>
                     <button
                       onClick={() => handleStartChatSession()}
-                      disabled={selectedPersonaIds.length === 0}
+                      disabled={startingChat || selectedPersonaIds.length === 0}
                       className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-semibold text-white shadow-lg shadow-indigo-600/20 flex items-center gap-2"
                     >
                       <Plus className="w-4 h-4" />
@@ -1733,10 +2316,11 @@ export function App() {
                 ) : (
                   <>
                     {/* Chat Room Top Header */}
-                    <div className="px-5 py-3 border-b border-slate-800 bg-slate-900/70 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div className="flex -space-x-1.5">
-                          {activeChatSession.participants.map((p) => (
+                    {/* Every line is cut to one row: in a large group this header would otherwise push the composer out of view. */}
+                    <div className="shrink-0 px-5 py-3 border-b border-slate-800 bg-slate-900/70 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0 max-w-full">
+                        <div className="flex items-center -space-x-1.5 shrink-0">
+                          {activeChatSession.participants.slice(0, MAX_HEADER_AVATARS).map((p) => (
                             <span
                               key={p.personaId}
                               className="text-2xl inline-block"
@@ -1745,14 +2329,33 @@ export function App() {
                               {p.avatarEmoji}
                             </span>
                           ))}
+                          {activeChatSession.participants.length > MAX_HEADER_AVATARS && (
+                            <span
+                              className="text-[11px] text-slate-400 pl-2.5"
+                              title={activeChatSession.participants
+                                .slice(MAX_HEADER_AVATARS)
+                                .map((p) => p.name)
+                                .join(', ')}
+                            >
+                              +{activeChatSession.participants.length - MAX_HEADER_AVATARS}
+                            </span>
+                          )}
                         </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <h3 className="text-sm font-bold text-slate-100">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <h3
+                              className="text-sm font-bold text-slate-100 truncate max-w-full"
+                              title={activeChatSession.title}
+                            >
                               {activeChatSession.title}
                             </h3>
                             <span
-                              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 ${
+                              title={
+                                activeChatSession.isGroupChat
+                                  ? 'Personas do not reveal confidential 1:1 memories to each other'
+                                  : 'Only you can open this chat'
+                              }
+                              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 max-w-full whitespace-nowrap overflow-hidden ${
                                 activeChatSession.isGroupChat
                                   ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
                                   : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -1760,31 +2363,38 @@ export function App() {
                             >
                               {activeChatSession.isGroupChat ? (
                                 <>
-                                  <ShieldCheck className="w-3 h-3" />
+                                  <ShieldCheck className="w-3 h-3 shrink-0" />
                                   Group Room • 1:1 Secrets Protected
                                 </>
                               ) : (
                                 <>
-                                  <Lock className="w-3 h-3" />
+                                  <Lock className="w-3 h-3 shrink-0" />
                                   Private 1-on-1 Room
                                 </>
                               )}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-400">
+                          <p
+                            className="text-[11px] text-slate-400 truncate"
+                            title={activeChatSession.participants.map((p) => p.name).join(', ')}
+                          >
                             Participants:{' '}
                             {activeChatSession.participants.map((p) => p.name).join(', ')}
                           </p>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 min-w-0 max-w-full">
                         {/* Cumulative Session Token Spend + Live Optimization Badge */}
                         <div
-                          className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] flex items-center gap-2.5"
-                          title="Cumulative tokens spent in this chat session & active context window optimization"
+                          className="min-w-0 overflow-hidden whitespace-nowrap px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] flex items-center gap-2.5"
+                          title={`Tokens spent in this chat: ${(
+                            activeChatSession.contextMetrics?.sessionTotalTokensSpent || 0
+                          ).toLocaleString()}. Next context window: ~${
+                            activeChatSession.contextMetrics?.estimatedPromptTokens || 0
+                          } tokens (${activeChatSession.contextMetrics?.savedPercentage || 0}% saved).`}
                         >
-                          <Zap className="w-3.5 h-3.5 text-amber-400" />
+                          <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           <span className="text-slate-300">
                             Chat Spent:{' '}
                             <strong className="text-amber-300">
@@ -1804,7 +2414,7 @@ export function App() {
 
                         <button
                           onClick={() => setShowMemoryInspector((prev) => !prev)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition ${
+                          className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition ${
                             showMemoryInspector
                               ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
                               : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -1818,8 +2428,8 @@ export function App() {
 
                     {/* Newly Learned Memory Notification Banner */}
                     {recentMemoryBanner.length > 0 && (
-                      <div className="px-5 py-2 bg-indigo-950/60 border-b border-indigo-500/30 flex items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-2 text-indigo-200 flex-wrap">
+                      <div className="shrink-0 max-h-24 overflow-y-auto px-5 py-2 bg-indigo-950/60 border-b border-indigo-500/30 flex items-start justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 text-indigo-200 flex-wrap min-w-0">
                           <Brain className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                           <span className="font-semibold">New Persona Memory Stored:</span>
                           {recentMemoryBanner.map((fact) => (
@@ -1853,7 +2463,7 @@ export function App() {
                     <div
                       ref={messagesContainerRef}
                       onScroll={handleMessagesScroll}
-                      className="flex-1 overflow-y-auto p-5 space-y-4"
+                      className="flex-1 overflow-y-auto p-5 max-sm:p-3 space-y-4 wrap-anywhere"
                     >
                       {/* Upward Pagination Loader / Older Messages Trigger */}
                       {activeChatSession.hasMoreMessages && (
@@ -1906,8 +2516,8 @@ export function App() {
                           </p>
                           <p>
                             {activeChatSession.isGroupChat
-                              ? 'In Group Chat mode, personas remember what they learned about you in past 1-on-1 chats, while keeping your 1-on-1 secrets strictly confidential from other personas.'
-                              : 'Anything you share in this 1-on-1 chat will be remembered by this persona across future 1-on-1 and Group chats.'}
+                              ? 'In Group Chat mode, personas remember what they learned about you in past 1-on-1 chats, while keeping your 1-on-1 secrets confidential from the other personas. Everyone in your workspace can see stored memories.'
+                              : 'Anything you share in this 1-on-1 chat will be remembered by this persona across future 1-on-1 and Group chats, for everyone in your workspace.'}
                           </p>
                         </div>
                       ) : (
@@ -1928,7 +2538,7 @@ export function App() {
                             return (
                               <div key={msg.id} className="flex justify-end">
                                 <div
-                                  className={`max-w-xl bg-indigo-600 text-white rounded-2xl rounded-br-sm px-4 py-3 shadow-md space-y-1.5 border ${
+                                  className={`min-w-0 max-w-xl bg-indigo-600 text-white rounded-2xl rounded-br-sm px-4 py-3 shadow-md space-y-1.5 border ${
                                     isSelectedTarget ? 'border-amber-300 ring-2 ring-amber-400/40' : 'border-transparent'
                                   }`}
                                 >
@@ -1981,20 +2591,21 @@ export function App() {
                             <div key={msg.id} className="flex items-start gap-3">
                               <button
                                 type="button"
+                                disabled={!canInspectPersonas}
                                 onClick={() => fullPersona && setInspectedPersona(fullPersona)}
-                                title="Click to inspect Persona DNA & System Prompt"
-                                className="w-9 h-9 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xl shrink-0 hover:border-indigo-500/50 transition"
+                                title={canInspectPersonas ? 'Click to inspect Persona DNA & System Prompt' : undefined}
+                                className="w-9 h-9 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xl shrink-0 enabled:hover:border-indigo-500/50 transition"
                               >
                                 {msg.avatarEmoji || '🧑'}
                               </button>
                               <div
-                                className={`max-w-2xl bg-slate-900/90 border rounded-2xl rounded-tl-sm px-4 py-3 shadow-md space-y-2 ${
+                                className={`min-w-0 max-w-2xl bg-slate-900/90 border rounded-2xl rounded-tl-sm px-4 py-3 shadow-md space-y-2 ${
                                   isSelectedTarget
                                     ? 'border-purple-500 ring-2 ring-purple-500/30'
                                     : 'border-slate-800'
                                 }`}
                               >
-                                <div className="flex items-center justify-between gap-4">
+                                <div className="flex max-sm:flex-wrap items-center justify-between gap-x-4 gap-y-1">
                                   <span className="text-xs font-bold text-indigo-300">
                                     {msg.personaName || 'Persona'}
                                   </span>
@@ -2087,7 +2698,7 @@ export function App() {
                                     <button
                                       key={other.personaId}
                                       type="button"
-                                      disabled={chatSending}
+                                      disabled={chatSending || chatUnavailable}
                                       onClick={() =>
                                         handleTriggerPersonaReplyToMessage(msg, [other.personaId])
                                       }
@@ -2108,10 +2719,39 @@ export function App() {
                       <div ref={chatEndRef} />
                     </div>
 
+                    {chatUnavailable && (
+                      <div
+                        role="status"
+                        className="shrink-0 px-5 py-2.5 border-t border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs flex items-start gap-2"
+                      >
+                        <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <p className="flex-1 min-w-0">
+                          <span
+                            className="line-clamp-2"
+                            title={missingParticipants.map((p) => p.name).join(', ') || undefined}
+                          >
+                            {activeChatSession.isGroupChat
+                              ? `No longer active in your workspace: ${
+                                  missingParticipants.map((p) => p.name).join(', ') || 'a participant'
+                                }.`
+                              : "This persona's package is no longer active in your workspace."}
+                          </span>
+                          You can still read or delete this chat.{' '}
+                          <button
+                            type="button"
+                            onClick={recheckPersonas}
+                            className="underline hover:text-white"
+                          >
+                            Check again
+                          </button>
+                        </p>
+                      </div>
+                    )}
+
                     {/* Message Composer Footer */}
                     <form
                       onSubmit={handleSendChatMessage}
-                      className="p-4 border-t border-slate-800 bg-slate-900/80 space-y-2.5"
+                      className="shrink-0 p-4 border-t border-slate-800 bg-slate-900/80 space-y-2.5"
                     >
                       {/* Selected Target Message Banner (Reply-To Selector) */}
                       {replyToMessage && (
@@ -2141,7 +2781,7 @@ export function App() {
 
                       {/* Group Chat Target Responder Selector */}
                       {(activeChatSession.isGroupChat || replyToMessage) && (
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs max-h-24 overflow-y-auto">
                           <span className="text-[11px] text-slate-400 mr-1">
                             Who replies in this turn:
                           </span>
@@ -2182,7 +2822,7 @@ export function App() {
                           type="text"
                           value={chatInput}
                           onChange={(e) => setChatInput(e.target.value)}
-                          disabled={chatSending}
+                          disabled={chatSending || chatUnavailable}
                           placeholder={
                             replyToMessage
                               ? `Add a comment, or leave blank & click button to let selected persona(s) reply directly to ${
@@ -2194,26 +2834,28 @@ export function App() {
                               ? `Message ${activeChatSession.participants.map((p) => p.name).join(', ')}...`
                               : `Message ${activeChatSession.participants[0]?.name || 'Persona'}...`
                           }
-                          className="flex-1 rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                          className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                         />
                         <button
                           type="submit"
-                          disabled={chatSending || (!chatInput.trim() && !replyToMessage)}
-                          className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white flex items-center gap-2 shadow-lg shadow-indigo-600/20 transition shrink-0"
+                          disabled={chatSending || chatUnavailable || (!chatInput.trim() && !replyToMessage)}
+                          className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white flex items-center gap-2 shadow-lg shadow-indigo-600/20 transition max-w-[60%]"
                         >
-                          <Send className="w-4 h-4" />
-                          {chatSending
-                            ? 'Replying...'
-                            : !chatInput.trim() && replyToMessage
-                            ? `Let ${
-                                targetResponderIds.length > 0
-                                  ? activeChatSession.participants
-                                      .filter((p) => targetResponderIds.includes(p.personaId))
-                                      .map((p) => p.name)
-                                      .join(', ')
-                                  : 'Persona(s)'
-                              } Reply`
-                            : 'Send'}
+                          <Send className="w-4 h-4 shrink-0" />
+                          <span className="truncate">
+                            {chatSending
+                              ? 'Replying...'
+                              : !chatInput.trim() && replyToMessage
+                              ? `Let ${
+                                  targetResponderIds.length > 0
+                                    ? activeChatSession.participants
+                                        .filter((p) => targetResponderIds.includes(p.personaId))
+                                        .map((p) => p.name)
+                                        .join(', ')
+                                    : 'Persona(s)'
+                                } Reply`
+                              : 'Send'}
+                          </span>
                         </button>
                       </div>
                     </form>
@@ -2223,8 +2865,8 @@ export function App() {
 
               {/* 3. RIGHT MEMORY, TOKEN OPTIMIZATION & PRIVACY INSPECTOR DRAWER */}
               {activeChatSession && showMemoryInspector && (
-                <div className="w-80 xl:w-96 border-l border-slate-800 bg-slate-900/50 flex flex-col shrink-0 overflow-y-auto p-4 space-y-4">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <div className="w-80 xl:w-96 max-w-full max-xl:absolute max-xl:inset-y-0 max-xl:right-0 max-xl:z-10 border-l border-slate-800 bg-slate-900 xl:bg-slate-900/50 flex flex-col shrink-0 overflow-y-auto p-4 space-y-4 wrap-anywhere">
+                  <div className="flex items-start justify-between border-b border-slate-800 pb-2.5">
                     <div>
                       <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
                         <Brain className="w-4 h-4" />
@@ -2233,7 +2875,15 @@ export function App() {
                       <p className="text-[11px] text-slate-400">
                         Cross-Session Recall & Token Optimization
                       </p>
+                      <p className="text-[11px] text-amber-300/90 mt-1">Shared with everyone in your workspace.</p>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowMemoryInspector(false)}
+                      className="xl:hidden text-xs text-slate-400 hover:text-white p-1.5"
+                    >
+                      Close
+                    </button>
                   </div>
 
                   {/* Card 1: Token Consumption & Sliding Window Telemetry */}
@@ -2309,6 +2959,7 @@ export function App() {
                       onClick={handleCompactSession}
                       disabled={
                         compactingMemory ||
+                        chatUnavailable ||
                         (activeChatSession.totalMessagesCount ??
                           activeChatSession.contextMetrics?.totalMessageCount ??
                           activeChatSession.messages.length) -
@@ -2340,7 +2991,8 @@ export function App() {
                     )}
                   </div>
 
-                  {/* Card 3: Each Participating Persona's Cross-Session Memory Vault */}
+                  {/* Card 3: Each Participating Persona's Cross-Session Memory Vault (comes with the persona list) */}
+                  {canReadPersonas && (
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-slate-200">
@@ -2372,7 +3024,7 @@ export function App() {
                                 className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
                                 title="Other personas in this group cannot see this vault"
                               >
-                                Isolated Vault
+                                Hidden from other personas
                               </span>
                             )}
                           </div>
@@ -2410,21 +3062,27 @@ export function App() {
                                         </>
                                       )}
                                     </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleDeletePersonaMemoryFact(part.personaId, f.id)
-                                      }
-                                      title="Forget this memory"
-                                      className="text-slate-500 hover:text-red-400"
-                                    >
-                                      ×
-                                    </button>
+                                    {canDeleteFact(hasPermission, user?.id ?? '', f) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeletePersonaMemoryFact(part.personaId, f.id)
+                                        }
+                                        title={
+                                          f.ownerUserId === user?.id
+                                            ? 'Forget this memory'
+                                            : 'Forget this memory (added by a teammate)'
+                                        }
+                                        className="text-slate-500 hover:text-red-400"
+                                      >
+                                        ×
+                                      </button>
+                                    )}
                                   </div>
                                   <p className="leading-relaxed">{f.fact}</p>
                                   {f.isConfidential && activeChatSession.isGroupChat && (
                                     <p className="text-[10px] text-amber-300/80 italic">
-                                      Protected: {part.name} remembers this internally but will never reveal it to other group members.
+                                      Protected: {part.name} remembers this internally but will never reveal it to the other personas.
                                     </p>
                                   )}
                                 </div>
@@ -2435,31 +3093,65 @@ export function App() {
                       );
                     })}
                   </div>
+                  )}
                 </div>
               )}
             </div>
+          ) : activeTab === 'tenant-admin' ? (
+            <TenantAdminPanel onPersonasChanged={refreshPersonas} onNotice={setNotice} />
+          ) : activeTab === 'platform-admin' ? (
+            <PlatformAdminPanel onPersonasChanged={refreshPersonas} onNotice={setNotice} />
           ) : (
-            /* ================= PERSONA STUDIO (BUILDER + JSON/MD) ================= */
-            <div className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* LEFT 7 COLUMNS: FACTOR BUILDER FORM */}
-              <div className="lg:col-span-7 space-y-6">
-                <div className="flex items-center justify-between bg-slate-900/90 border border-slate-800 rounded-2xl p-4">
+            /* ================= PERSONA STUDIO (BUILDER; JSON/MD FOR THE PLATFORM ONLY) ================= */
+            <div
+              className={`mx-auto p-6 grid grid-cols-1 gap-6 ${
+                canInspectPersonas ? 'max-w-7xl lg:grid-cols-12' : 'max-w-4xl'
+              }`}
+            >
+              {/* FACTOR BUILDER FORM */}
+              <div className={`min-w-0 space-y-6 ${canInspectPersonas ? 'lg:col-span-7' : ''}`}>
+                <div className="flex items-center justify-between gap-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-4">
                   <div>
-                    <h2 className="text-base font-bold text-slate-100">
+                    <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
                       Persona Factors & Developmental Tree
+                      {!canEditCurrent && <ReadOnlyBadge canClone={canCloneCurrent} />}
                     </h2>
                     <p className="text-xs text-slate-400">
-                      All demographic, financial, and psychological factors compile into the System Prompt on the right in real time.
+                      {canEditCurrent
+                        ? canInspectPersonas
+                          ? 'All demographic, financial, and psychological factors compile into the System Prompt on the right in real time.'
+                          : 'Describe the demographic, financial, and psychological background of the persona.'
+                        : `This persona comes with a package and cannot be changed here.${
+                            canCloneCurrent ? ' Clone it to make an editable copy.' : ''
+                          }`}
                     </p>
+                    {isPlatformContext && editingPersona.scope !== 'tenant' && (
+                      <p className="text-xs text-amber-300 mt-1">
+                        Global persona: changes reach all tenants with this package.
+                      </p>
+                    )}
                   </div>
-                  <button
-                    onClick={handleSavePersona}
-                    disabled={savingPersona}
-                    className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 transition"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    {savingPersona ? 'Saving...' : 'Save Persona'}
-                  </button>
+                  {canEditCurrent ? (
+                    <button
+                      onClick={handleSavePersona}
+                      disabled={savingPersona}
+                      className="shrink-0 flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 transition"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {savingPersona ? 'Saving...' : 'Save Persona'}
+                    </button>
+                  ) : (
+                    canCloneCurrent && (
+                      <button
+                        onClick={() => handleClonePersona(editingPersona.id!)}
+                        disabled={cloningPersonaId !== null}
+                        className="shrink-0 flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-indigo-600/20 transition"
+                      >
+                        <CopyPlus className="w-4 h-4" />
+                        {cloningPersonaId === editingPersona.id ? 'Cloning...' : 'Clone to Edit'}
+                      </button>
+                    )
+                  )}
                 </div>
 
                 {saveMessage && (
@@ -2468,6 +3160,7 @@ export function App() {
                   </div>
                 )}
 
+                <fieldset disabled={!canEditCurrent} className="space-y-6 min-w-0 disabled:opacity-70">
                 {/* 1. CORE DEMOGRAPHICS */}
                 <section className="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
                   <h3 className="text-sm font-bold text-indigo-400 uppercase tracking-wider">
@@ -2507,6 +3200,13 @@ export function App() {
                       </div>
                     </div>
                   </div>
+
+                  <LabelsField
+                    key={editingPersona.id ?? 'new'}
+                    labels={editingPersona.labels ?? []}
+                    onChange={(labels) => setEditingPersona({ ...editingPersona, labels })}
+                    packages={picksPackages && editingPersona.scope !== 'tenant' ? packages : undefined}
+                  />
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
@@ -3184,135 +3884,156 @@ export function App() {
                     ))}
                   </div>
                 </section>
+                </fieldset>
               </div>
 
               {/* RIGHT 5 COLUMNS: LIVE HYBRID OUTPUT (MARKDOWN SYSTEM PROMPT + JSON DNA) */}
-              <div className="lg:col-span-5">
-                <div className="sticky top-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100vh-7rem)]">
-                  <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <span className="text-2xl">{editingPersona.avatarEmoji}</span>
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-100">
-                          {editingPersona.name || 'Unnamed Persona'} • Hybrid Output
-                        </h3>
-                        <p className="text-[11px] text-slate-400">
-                          Live Compiled System Prompt (.md) & JSON Schema
-                        </p>
+              {canInspectPersonas && (
+                <div className="lg:col-span-5">
+                  <div className="sticky top-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100vh-7rem)]">
+                    <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="text-2xl">{editingPersona.avatarEmoji}</span>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-100">
+                            {editingPersona.name || 'Unnamed Persona'} • Hybrid Output
+                          </h3>
+                          <p className="text-[11px] text-slate-400">
+                            Live Compiled System Prompt (.md) & JSON Schema
+                          </p>
+                        </div>
                       </div>
+
+                      <button
+                        onClick={() => {
+                          const textToCopy =
+                            previewTab === 'md'
+                              ? editingPersona.compiledSystemPromptMd || ''
+                              : JSON.stringify(editingPersona, null, 2);
+                          navigator.clipboard.writeText(textToCopy);
+                        }}
+                        className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Copy
+                      </button>
                     </div>
 
-                    <button
-                      onClick={() => {
-                        const textToCopy =
+                    {/* Output Sub-tabs */}
+                    <div className="flex border-b border-slate-800 bg-slate-950/60 p-1.5 gap-1">
+                      <button
+                        onClick={() => setPreviewTab('md')}
+                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
                           previewTab === 'md'
-                            ? editingPersona.compiledSystemPromptMd || ''
-                            : JSON.stringify(editingPersona, null, 2);
-                        navigator.clipboard.writeText(textToCopy);
-                      }}
-                      className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      Copy
-                    </button>
-                  </div>
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        Markdown Prompt (.md)
+                      </button>
+                      <button
+                        onClick={() => setPreviewTab('psych')}
+                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
+                          previewTab === 'psych'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Brain className="w-3.5 h-3.5" />
+                        Psychological Synthesis
+                      </button>
+                      <button
+                        onClick={() => setPreviewTab('json')}
+                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
+                          previewTab === 'json'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <FileJson className="w-3.5 h-3.5" />
+                        JSON DNA (.json)
+                      </button>
+                    </div>
 
-                  {/* Output Sub-tabs */}
-                  <div className="flex border-b border-slate-800 bg-slate-950/60 p-1.5 gap-1">
-                    <button
-                      onClick={() => setPreviewTab('md')}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
-                        previewTab === 'md'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      Markdown Prompt (.md)
-                    </button>
-                    <button
-                      onClick={() => setPreviewTab('psych')}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
-                        previewTab === 'psych'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <Brain className="w-3.5 h-3.5" />
-                      Psychological Synthesis
-                    </button>
-                    <button
-                      onClick={() => setPreviewTab('json')}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium ${
-                        previewTab === 'json'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <FileJson className="w-3.5 h-3.5" />
-                      JSON DNA (.json)
-                    </button>
-                  </div>
+                    <div className="flex-1 overflow-y-auto p-4">
+                      {previewTab === 'md' && (
+                        <pre className="text-xs font-mono text-slate-200 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
+                          {editingPersona.compiledSystemPromptMd}
+                        </pre>
+                      )}
 
-                  <div className="flex-1 overflow-y-auto p-4">
-                    {previewTab === 'md' && (
-                      <pre className="text-xs font-mono text-slate-200 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
-                        {editingPersona.compiledSystemPromptMd}
-                      </pre>
-                    )}
+                      {previewTab === 'psych' && editingPersona.synthesizedProfile && (
+                        <div className="space-y-3 text-xs">
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-indigo-400 block mb-1">
+                              Developmental & Age Summary
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.developmentalSummary}
+                            </p>
+                          </div>
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-emerald-400 block mb-1">
+                              Financial Trajectory Psychology
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.financialPsychology}
+                            </p>
+                          </div>
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-purple-400 block mb-1">
+                              Big-Five Cognitive Decision Filter
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.cognitiveAndDecisionFilter}
+                            </p>
+                          </div>
+                          <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
+                            <span className="font-bold text-amber-400 block mb-1">
+                              Linguistic Tone & Voice
+                            </span>
+                            <p className="text-slate-300 leading-relaxed">
+                              {editingPersona.synthesizedProfile.linguisticTone}
+                            </p>
+                          </div>
+                        </div>
+                      )}
 
-                    {previewTab === 'psych' && editingPersona.synthesizedProfile && (
-                      <div className="space-y-3 text-xs">
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-indigo-400 block mb-1">
-                            Developmental & Age Summary
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.developmentalSummary}
-                          </p>
-                        </div>
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-emerald-400 block mb-1">
-                            Financial Trajectory Psychology
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.financialPsychology}
-                          </p>
-                        </div>
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-purple-400 block mb-1">
-                            Big-Five Cognitive Decision Filter
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.cognitiveAndDecisionFilter}
-                          </p>
-                        </div>
-                        <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
-                          <span className="font-bold text-amber-400 block mb-1">
-                            Linguistic Tone & Voice
-                          </span>
-                          <p className="text-slate-300 leading-relaxed">
-                            {editingPersona.synthesizedProfile.linguisticTone}
-                          </p>
-                        </div>
-                      </div>
-                    )}
-
-                    {previewTab === 'json' && (
-                      <pre className="text-xs font-mono text-emerald-300 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
-                        {JSON.stringify(editingPersona, null, 2)}
-                      </pre>
-                    )}
+                      {previewTab === 'json' && (
+                        <pre className="text-xs font-mono text-emerald-300 whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800">
+                          {JSON.stringify(editingPersona, null, 2)}
+                        </pre>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
         </main>
       </div>
 
+      {/* DELETE CONFIRMATION */}
+      {personaToDelete && (
+        <FormModal
+          title={`Delete ${personaToDelete.name}?`}
+          submitLabel="Delete"
+          danger
+          onClose={() => setPersonaToDelete(null)}
+          onSubmit={() => handleDeletePersona(personaToDelete.id!)}
+        >
+          <p className="text-sm text-slate-300">
+            {personaToDelete.scope === 'global'
+              ? 'This is a global persona. It and its memories disappear for every tenant.'
+              : 'The persona and its memories disappear for everyone in the workspace.'}{' '}
+            Existing chats with it become read-only. This cannot be undone.
+          </p>
+        </FormModal>
+      )}
+
       {/* PERSONA DNA / MD INSPECTION MODAL */}
-      {inspectedPersona && (
+      {canInspectPersonas && inspectedPersona && (
         <div
           className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setInspectedPersona(null)}
@@ -3361,7 +4082,7 @@ export function App() {
       )}
 
       {/* LLM & CONNECTION SETTINGS MODAL */}
-      {showSettingsModal && (
+      {canConfigureLlm && showSettingsModal && (
         <div
           className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4"
           onClick={() => setShowSettingsModal(false)}
@@ -3388,16 +4109,13 @@ export function App() {
                 <input
                   type="password"
                   value={apiKeyOverride}
-                  onChange={(e) => {
-                    setApiKeyOverride(e.target.value);
-                    localStorage.setItem('personalab_gemini_key', e.target.value);
-                  }}
+                  onChange={(e) => setApiKeyOverride(e.target.value)}
                   placeholder="Enter API key here or configure in backend/appsettings.json"
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-sm"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
                   Note: If left blank, the backend uses <code>LlmSettings:Gemini:ApiKey</code> from{' '}
-                  <code>backend/appsettings.json</code>.
+                  <code>backend/appsettings.json</code>. An override is kept in memory only and is forgotten on reload.
                 </p>
               </div>
 
@@ -3499,9 +4217,10 @@ export function App() {
         </div>
       )}
 
-      {/* FLOATING WARNING TOAST VIEW FOR LLM API ERRORS / QUOTA LIMITS */}
-      {chatToastWarnings.length > 0 && (
-        <div className="fixed top-20 right-6 z-50 max-w-md w-full space-y-2.5 pointer-events-auto">
+      {/* FLOATING TOASTS: ACTION FAILURES AND LLM API ERRORS / QUOTA LIMITS */}
+      {(notice || chatToastWarnings.length > 0) && (
+        <div className="fixed top-20 right-6 z-50 max-w-md w-[calc(100%-3rem)] space-y-2.5 pointer-events-auto">
+          {notice && <NoticeToast notice={notice} onDismiss={() => setNotice(null)} />}
           {chatToastWarnings.map((warn, idx) => (
             <div
               key={`${warn.personaId}-${idx}`}
@@ -3515,11 +4234,19 @@ export function App() {
                   <div>
                     <h4 className="font-bold text-amber-300 flex items-center gap-1.5">
                       <span>{warn.avatarEmoji}</span>
-                      <span>{warn.personaName} • LLM Warning</span>
+                      <span>
+                        {warn.personaId === 'system'
+                          ? warn.personaName
+                          : canConfigureLlm
+                          ? `${warn.personaName} • LLM Warning`
+                          : `${warn.personaName} could not reply`}
+                      </span>
                     </h4>
-                    <span className="text-[10px] text-slate-400">
-                      Provider: {warn.provider} ({warn.model})
-                    </span>
+                    {canConfigureLlm && (
+                      <span className="text-[10px] text-slate-400">
+                        Provider: {warn.provider} ({warn.model})
+                      </span>
+                    )}
                   </div>
                 </div>
                 <button
@@ -3538,53 +4265,55 @@ export function App() {
                 {warn.errorMessage}
               </p>
 
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
-                {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.1-flash-lite' && (
+              {canConfigureLlm && (
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                  {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.1-flash-lite' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGeminiModel('gemini-3.1-flash-lite');
+                        localStorage.setItem('personalab_gemini_model', 'gemini-3.1-flash-lite');
+                        setChatToastWarnings([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                    >
+                      Switch to gemini-3.1-flash-lite
+                    </button>
+                  )}
+                  {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.5-flash-lite' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGeminiModel('gemini-3.5-flash-lite');
+                        localStorage.setItem('personalab_gemini_model', 'gemini-3.5-flash-lite');
+                        setChatToastWarnings([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 font-semibold text-[11px] transition"
+                    >
+                      Switch to gemini-3.5-flash-lite
+                    </button>
+                  )}
+                  {provider !== 'Ollama' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProvider('Ollama');
+                        setChatToastWarnings([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                    >
+                      Switch to Local Ollama
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setGeminiModel('gemini-3.1-flash-lite');
-                      localStorage.setItem('personalab_gemini_model', 'gemini-3.1-flash-lite');
-                      setChatToastWarnings([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
+                    onClick={() => setShowSettingsModal(true)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition"
                   >
-                    Switch to gemini-3.1-flash-lite
+                    Model Settings
                   </button>
-                )}
-                {warn.provider === 'Gemini' && geminiModel !== 'gemini-3.5-flash-lite' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setGeminiModel('gemini-3.5-flash-lite');
-                      localStorage.setItem('personalab_gemini_model', 'gemini-3.5-flash-lite');
-                      setChatToastWarnings([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 font-semibold text-[11px] transition"
-                  >
-                    Switch to gemini-3.5-flash-lite
-                  </button>
-                )}
-                {provider !== 'Ollama' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProvider('Ollama');
-                      setChatToastWarnings([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 font-semibold text-[11px] transition"
-                  >
-                    Switch to Local Ollama
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowSettingsModal(true)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition"
-                >
-                  Model Settings
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           ))}
         </div>

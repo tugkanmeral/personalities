@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Caching.Memory;
+using Personalities.Api.Auth;
 using Personalities.Api.Models;
 using Personalities.Api.Repositories;
 
@@ -6,14 +8,15 @@ namespace Personalities.Api.Services;
 
 /// <summary>
 /// Builds dashboard read models (demographics + token usage) from lightweight storage projections and keeps
-/// them in IMemoryCache. Storage is only queried when the cache is cold, has expired, or a write
-/// (persona / chat / arena) invalidated it through PersonaRepository change events. Label switching on the
-/// demographics panel is computed from the cached persona snapshot and never touches storage.
+/// them in IMemoryCache, separately per tenant. Storage is only queried when the cache is cold, has expired, or
+/// a write (persona / chat / arena) invalidated it through the repositories' change events. Label switching on
+/// the demographics panel is computed from the cached persona snapshot and never touches storage.
+/// Cached objects are shared between users: anything specific to the caller is applied to copies.
 /// </summary>
 public class DashboardService
 {
-    private const string PersonaSnapshotKey = "dashboard:persona-demographics";
-    private const string TokenUsageKey = "dashboard:token-usage";
+    /// <summary>Cache view of god in platform context; cannot be a tenant id. A manager of the platform tenant sees less.</summary>
+    private const string PlatformView = "@platform";
 
     /// <summary>Safety-net lifetime; writes invalidate the cache immediately anyway.</summary>
     private static readonly TimeSpan SnapshotLifetime = TimeSpan.FromMinutes(10);
@@ -31,53 +34,66 @@ public class DashboardService
         ("65+", 65, null)
     };
 
-    private readonly PersonaRepository _repo;
+    private readonly PersonaRepository _personas;
+    private readonly ChatRepository _chats;
     private readonly IMemoryCache _cache;
     private readonly ILogger<DashboardService> _logger;
-    private readonly SemaphoreSlim _personaLoadLock = new(1, 1);
-    private readonly SemaphoreSlim _tokenLoadLock = new(1, 1);
 
-    public DashboardService(PersonaRepository repo, IMemoryCache cache, ILogger<DashboardService> logger)
+    /// <summary>One lock per kind and view, so a slow tenant does not block the others.</summary>
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _loadLocks = new();
+
+    // Versions are part of the cache keys and are read before loading. Raising one is the whole invalidation: a
+    // load that raced with a write lands under a key nobody reads again and simply expires.
+    private int _globalPersonaVersion;
+    private readonly ConcurrentDictionary<string, int> _personaVersions = new();
+    private readonly ConcurrentDictionary<string, int> _tokenVersions = new();
+
+    public DashboardService(
+        PersonaRepository personas, ChatRepository chats, IMemoryCache cache, ILogger<DashboardService> logger)
     {
-        _repo = repo;
+        _personas = personas;
+        _chats = chats;
         _cache = cache;
         _logger = logger;
 
-        _repo.PersonasChanged += InvalidatePersonas;
-        _repo.ChatSessionsChanged += InvalidateTokenUsage;
-        _repo.ArenaSessionsChanged += InvalidateTokenUsage;
+        _personas.PersonasChanged += InvalidatePersonas;
+        _chats.ChatSessionsChanged += InvalidateTokenUsage;
+        _chats.ArenaSessionsChanged += InvalidateTokenUsage;
     }
 
-    // Bumped on every invalidation so a load that raced with a write never caches stale data.
-    private int _personaVersion;
-    private int _tokenVersion;
-
-    public void InvalidatePersonas()
+    /// <summary>Null invalidates all tenants (a global persona or package changed).</summary>
+    public void InvalidatePersonas(string? tenantId)
     {
-        Interlocked.Increment(ref _personaVersion);
-        _cache.Remove(PersonaSnapshotKey);
+        if (tenantId == null)
+        {
+            Interlocked.Increment(ref _globalPersonaVersion);
+        }
+        else
+        {
+            _personaVersions.AddOrUpdate(tenantId, 1, (_, version) => version + 1);
+        }
     }
 
-    public void InvalidateTokenUsage()
-    {
-        Interlocked.Increment(ref _tokenVersion);
-        _cache.Remove(TokenUsageKey);
-    }
+    public void InvalidateTokenUsage(string tenantId) =>
+        _tokenVersions.AddOrUpdate(tenantId, 1, (_, version) => version + 1);
 
     // ================= DEMOGRAPHICS =================
 
-    public async Task<DemographicsDashboardResponse> GetDemographicsAsync(string? label, bool forceRefresh = false)
+    public async Task<DemographicsDashboardResponse> GetDemographicsAsync(
+        TenantScope scope, string? label, bool forceRefresh = false)
     {
         if (forceRefresh)
         {
-            InvalidatePersonas();
+            InvalidatePersonas(scope.TenantId);
         }
 
+        var view = $"dashboard:demographics:{(scope.IsPlatformView ? PlatformView : scope.TenantId)}";
+        var version = $"{Volatile.Read(ref _globalPersonaVersion)}:{_personaVersions.GetValueOrDefault(scope.TenantId)}";
+
         var (snapshot, fromCache) = await GetOrLoadAsync(
-            PersonaSnapshotKey,
-            _personaLoadLock,
-            () => Volatile.Read(ref _personaVersion),
-            async () => await _repo.GetPersonaDemographicRowsAsync());
+            view,
+            version,
+            () => _personas.GetDemographicRowsAsync(scope, CancellationToken.None));
 
         var rows = snapshot.Value;
         var selectedLabel = (label ?? string.Empty).Trim();
@@ -149,20 +165,19 @@ public class DashboardService
 
     // ================= TOKEN USAGE =================
 
-    public async Task<TokenUsageDashboardResponse> GetTokenUsageAsync(bool forceRefresh = false)
+    public async Task<TokenUsageDashboardResponse> GetTokenUsageAsync(TenantScope scope, bool forceRefresh = false)
     {
         if (forceRefresh)
         {
-            InvalidateTokenUsage();
+            InvalidateTokenUsage(scope.TenantId);
         }
 
         var (snapshot, fromCache) = await GetOrLoadAsync(
-            TokenUsageKey,
-            _tokenLoadLock,
-            () => Volatile.Read(ref _tokenVersion),
-            BuildTokenUsageAsync);
+            $"dashboard:tokens:{scope.TenantId}",
+            $"{_tokenVersions.GetValueOrDefault(scope.TenantId)}",
+            () => BuildTokenUsageAsync(scope.TenantId));
 
-        // Return a shallow copy so the cached instance's cache flag is never mutated by concurrent readers.
+        // Return a shallow copy: the cached instance is shared by all users of the tenant.
         var cached = snapshot.Value;
         return new TokenUsageDashboardResponse
         {
@@ -176,15 +191,35 @@ public class DashboardService
             Totals = cached.Totals,
             Savings = cached.Savings,
             ByModel = cached.ByModel,
-            Sessions = cached.Sessions,
+            Sessions = cached.Sessions.Select(s => s.OwnerUserId == scope.UserId ? s : WithoutTitle(s)).ToList(),
             Cache = snapshot.ToInfo(fromCache)
         };
     }
 
-    private async Task<TokenUsageDashboardResponse> BuildTokenUsageAsync()
+    /// <summary>A title can quote the first message, which only the owner of the chat may read.</summary>
+    private static SessionTokenUsage WithoutTitle(SessionTokenUsage s) => new()
     {
-        var sessionsTask = _repo.GetChatSessionTokenRowsAsync();
-        var arenaCountTask = _repo.GetArenaSessionCountAsync();
+        SessionId = s.SessionId,
+        OwnerUserId = s.OwnerUserId,
+        Title = s.IsGroupChat ? "Group chat" : "1-on-1 chat",
+        IsGroupChat = s.IsGroupChat,
+        Participants = s.Participants,
+        MessageCount = s.MessageCount,
+        AssistantReplies = s.AssistantReplies,
+        InputTokens = s.InputTokens,
+        OutputTokens = s.OutputTokens,
+        CompactionTokens = s.CompactionTokens,
+        TotalTokens = s.TotalTokens,
+        NetTokensSaved = s.NetTokensSaved,
+        CompactedMessageCount = s.CompactedMessageCount,
+        CurrentContextSavedPercentage = s.CurrentContextSavedPercentage,
+        UpdatedAtUtc = s.UpdatedAtUtc
+    };
+
+    private async Task<TokenUsageDashboardResponse> BuildTokenUsageAsync(string tenantId)
+    {
+        var sessionsTask = _chats.GetTokenRowsAsync(tenantId, CancellationToken.None);
+        var arenaCountTask = _chats.CountArenaSessionsAsync(tenantId, CancellationToken.None);
         await Task.WhenAll(sessionsTask, arenaCountTask);
 
         var sessions = sessionsTask.Result;
@@ -279,6 +314,7 @@ public class DashboardService
             response.Sessions.Add(new SessionTokenUsage
             {
                 SessionId = session.Id,
+                OwnerUserId = session.OwnerUserId,
                 Title = session.Title,
                 IsGroupChat = session.IsGroupChat,
                 Participants = session.Participants,
@@ -329,19 +365,20 @@ public class DashboardService
     }
 
     /// <summary>
-    /// Cache-aside load with a per-key lock so concurrent cold requests trigger a single storage read.
+    /// Cache-aside load with a lock per view so concurrent cold requests trigger a single storage read.
     /// </summary>
     private async Task<(Snapshot<T> Snapshot, bool FromCache)> GetOrLoadAsync<T>(
-        string key,
-        SemaphoreSlim loadLock,
-        Func<int> currentVersion,
+        string view,
+        string version,
         Func<Task<T>> loader)
     {
+        var key = $"{view}:{version}";
         if (_cache.TryGetValue(key, out Snapshot<T>? hit) && hit != null)
         {
             return (hit, true);
         }
 
+        var loadLock = _loadLocks.GetOrAdd(view, _ => new SemaphoreSlim(1, 1));
         await loadLock.WaitAsync();
         try
         {
@@ -350,25 +387,19 @@ public class DashboardService
                 return (hit, true);
             }
 
-            var versionAtStart = currentVersion();
             var now = DateTime.UtcNow;
-            var value = await loader();
             var snapshot = new Snapshot<T>
             {
-                Value = value,
+                Value = await loader(),
                 TakenAtUtc = now,
                 ExpiresAtUtc = now.Add(SnapshotLifetime)
             };
 
-            if (currentVersion() == versionAtStart)
+            _cache.Set(key, snapshot, new MemoryCacheEntryOptions
             {
-                _cache.Set(key, snapshot, new MemoryCacheEntryOptions
-                {
-                    AbsoluteExpirationRelativeToNow = SnapshotLifetime
-                });
-                _logger.LogInformation("Dashboard cache '{Key}' refreshed from storage.", key);
-            }
-
+                AbsoluteExpirationRelativeToNow = SnapshotLifetime
+            });
+            _logger.LogInformation("Dashboard cache '{Key}' refreshed from storage.", key);
             return (snapshot, false);
         }
         finally
