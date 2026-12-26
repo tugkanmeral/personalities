@@ -17,7 +17,7 @@ interface TriggerProps {
   onKeyDown: (e: KeyboardEvent) => void;
 }
 
-type Placement = 'top-start' | 'bottom-end';
+type Placement = 'top-start' | 'bottom-start' | 'bottom-end';
 
 interface MenuProps {
   /** Accessible name of the item list. */
@@ -44,7 +44,7 @@ function position(panel: HTMLElement, trigger: HTMLElement, placement: Placement
   const below = rect.bottom + GAP;
   const preferAbove = placement === 'top-start';
   const useAbove = preferAbove ? above >= EDGE || below > maxTop : below > maxTop && above >= EDGE;
-  const left = preferAbove ? rect.left : rect.right - panel.offsetWidth;
+  const left = placement === 'bottom-end' ? rect.right - panel.offsetWidth : rect.left;
 
   panel.style.top = `${Math.max(EDGE, Math.min(useAbove ? above : below, maxTop))}px`;
   panel.style.left = `${Math.max(EDGE, Math.min(left, maxLeft))}px`;
@@ -136,9 +136,10 @@ export function Menu({ label, trigger, items, header, placement = 'bottom-end' }
         >
           {header && <div className="mb-1.5 border-b px-2.5 pt-1.5 pb-2.5">{header}</div>}
           <div role="menu" id={menuId} aria-label={label}>
-            {items.map((item) => (
+            {items.map((item, i) => (
               <button
-                key={item.label}
+                // Labels can repeat: two personas may have the same name.
+                key={i}
                 type="button"
                 role="menuitem"
                 tabIndex={-1}

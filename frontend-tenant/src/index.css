@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* Little height, as with an open phone keyboard. */
+@custom-variant short (@media (max-height: 26rem));
+
 /* Tailwind's own palette and scales are switched off, so only the tokens below produce any CSS. */
 @theme {
   --color-*: initial;

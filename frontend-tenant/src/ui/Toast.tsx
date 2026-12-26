@@ -32,7 +32,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={showToast}>
       {children}
       {/* Both regions exist from the start: screen readers only announce changes inside a known one. */}
-      <div className="fixed inset-x-4 top-4 z-20 mx-auto max-w-sm md:top-auto md:right-6 md:bottom-6 md:left-auto md:w-96">
+      <div className="fixed inset-x-4 top-4 z-20 mx-auto max-w-sm md:top-6 md:right-6 md:left-auto md:w-96">
         <div role="status">{toast?.kind === 'success' && card}</div>
         <div role="alert">{toast?.kind === 'error' && card}</div>
       </div>

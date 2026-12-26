@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
 import { createBrowserRouter, Navigate, type RouteObject } from 'react-router';
+import { ConversationPage } from './chat/ConversationPage';
+import { NewChatPage } from './chat/NewChatPage';
 import { useSession } from './session/SessionProvider';
 import { AppShell } from './shell/AppShell';
 import { landingPath, type PagePath, PAGES } from './shell/pages';
@@ -8,7 +10,7 @@ import { RootLayout } from './shell/RootLayout';
 import { CrashPage, NotFoundPage, NothingAvailablePage, UnbuiltPage } from './shell/StatusPages';
 
 const pageElements: Record<PagePath, ReactNode> = {
-  '/chat': <UnbuiltPage title="New chat" />,
+  '/chat': <NewChatPage />,
   '/arena': <UnbuiltPage title="Arena" />,
   '/personas': <UnbuiltPage title="Personas" />,
   '/overview': <UnbuiltPage title="Overview" />,
@@ -46,6 +48,14 @@ export const router = createBrowserRouter([
             path,
             element: <RequirePermission permission={permission}>{pageElements[path]}</RequirePermission>,
           })),
+          {
+            path: '/chat/:chatId',
+            element: (
+              <RequirePermission permission="chat:use">
+                <ConversationPage />
+              </RequirePermission>
+            ),
+          },
           { path: '*', element: <NotFoundPage /> },
         ],
       },

@@ -1,5 +1,7 @@
+import { useRef } from 'react';
 import { ChartColumn, type LucideIcon, MessagesSquare, Package, SquarePen, UsersRound, UserRoundCog } from 'lucide-react';
 import { NavLink } from 'react-router';
+import { ChatHistory } from '../chat/ChatHistory';
 import { useSession } from '../session/SessionProvider';
 import { buttonClass } from '../ui/Button';
 import { Wordmark } from '../ui/Logo';
@@ -19,6 +21,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { hasPermission } = useSession();
   const pages = allowedPages(hasPermission);
   const newChat = pages.find((page) => page.path === '/chat');
+  const newChatRef = useRef<HTMLAnchorElement>(null);
 
   return (
     <div className="flex h-full flex-col">
@@ -27,7 +30,13 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </div>
       {newChat && (
         <div className="shrink-0 px-3 pt-2 pb-1">
-          <NavLink to={newChat.path} onClick={onNavigate} className={`${buttonClass('primary')} w-full max-md:h-11`}>
+          <NavLink
+            ref={newChatRef}
+            to={newChat.path}
+            end
+            onClick={onNavigate}
+            className={`${buttonClass('primary')} w-full max-md:h-11`}
+          >
             <SquarePen aria-hidden />
             {newChat.label}
           </NavLink>
@@ -59,6 +68,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
               })}
           </ul>
         </nav>
+        {newChat && <ChatHistory onNavigate={onNavigate} newChatRef={newChatRef} />}
       </div>
       <div className="shrink-0 border-t p-2">
         <AccountMenu />
