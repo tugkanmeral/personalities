@@ -31,8 +31,8 @@ export function AccountMenu() {
           label: 'Sign out',
           icon: <LogOut />,
           onSelect: () => {
-            // The next person must not land on the page this one left.
-            navigate('/', { replace: true });
+            // The next person must not land on the page this one left. The state tells useUnsavedGuard not to ask.
+            navigate('/', { replace: true, state: { signingOut: true } });
             signOut();
           },
         },

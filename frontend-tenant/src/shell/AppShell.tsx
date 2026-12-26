@@ -1,6 +1,6 @@
-import { type RefObject, useEffect, useRef, useState } from 'react';
+import { type RefObject, type UIEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Menu as MenuIcon } from 'lucide-react';
-import { Outlet, useLocation } from 'react-router';
+import { Outlet, useLocation, useNavigationType } from 'react-router';
 import { IconButton } from '../ui/IconButton';
 import { Wordmark } from '../ui/Logo';
 import { NavDrawer } from './NavDrawer';
@@ -10,6 +10,7 @@ export function AppShell() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
   useFocusOnPageChange(mainRef);
+  const rememberPosition = useScrollPosition(mainRef);
 
   return (
     <div className="flex h-dvh flex-col md:flex-row">
@@ -34,11 +35,38 @@ export function AppShell() {
       </header>
       {drawerOpen && <NavDrawer onClose={() => setDrawerOpen(false)} />}
 
-      <main id="main" ref={mainRef} tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+      {/* relative: otherwise hidden (sr-only) elements in a long page would make the document itself scroll. */}
+      <main
+        id="main"
+        ref={mainRef}
+        tabIndex={-1}
+        onScroll={rememberPosition}
+        className="relative min-h-0 min-w-0 flex-1 overflow-y-auto"
+      >
         <Outlet />
       </main>
     </div>
   );
+}
+
+/** A new page starts at the top; Back and Forward return to where the page was left. Returns the scroll handler. */
+function useScrollPosition(mainRef: RefObject<HTMLElement | null>) {
+  const { key, pathname } = useLocation();
+  const navigationType = useNavigationType();
+  const positionsRef = useRef(new Map<string, number>());
+  const pathnameRef = useRef(pathname);
+
+  useLayoutEffect(() => {
+    const main = mainRef.current!;
+    const positions = positionsRef.current;
+    // For example a filter that is kept in the address.
+    const isSamePage = navigationType === 'REPLACE' && pathnameRef.current === pathname;
+    pathnameRef.current = pathname;
+    if (isSamePage) positions.set(key, main.scrollTop);
+    else main.scrollTop = navigationType === 'POP' ? (positions.get(key) ?? 0) : 0;
+  }, [key, pathname, navigationType, mainRef]);
+
+  return (e: UIEvent<HTMLElement>) => positionsRef.current.set(key, e.currentTarget.scrollTop);
 }
 
 /** Lets keyboard and screen reader users continue in the new page instead of in the old link. */

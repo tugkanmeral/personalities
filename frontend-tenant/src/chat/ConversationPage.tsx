@@ -170,7 +170,7 @@ function OpenConversation({ chat }: { chat: ChatDetail }) {
             tone={notice.tone}
             action={
               missing ? (
-                <Button size="sm" className="max-md:h-11" onClick={() => store.checkAgain(id)}>
+                <Button size="sm" onClick={() => store.checkAgain(id)}>
                   Check again
                 </Button>
               ) : (

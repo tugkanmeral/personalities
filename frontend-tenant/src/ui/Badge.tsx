@@ -11,7 +11,7 @@ const TONES = {
 /** The text must carry the meaning, never the colour alone. */
 export function Badge({ tone, children }: { tone: keyof typeof TONES; children: ReactNode }) {
   return (
-    <span className={`inline-flex rounded-sm px-2 py-0.5 text-xs font-medium whitespace-nowrap ${TONES[tone]}`}>
+    <span className={`inline-block max-w-full rounded-sm px-2 py-0.5 text-xs font-medium wrap-anywhere ${TONES[tone]}`}>
       {children}
     </span>
   );

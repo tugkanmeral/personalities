@@ -1,20 +1,28 @@
-import { ApiError, isAbortError } from '@shared/client';
-import type { PersonaApi, PersonaSummary } from './api';
+import { ApiError, errorText, isAbortError } from '@shared/client';
+import type { Persona, PersonaApi } from './api';
 
 export interface PersonaState {
   status: 'idle' | 'loading' | 'ready' | 'error' | 'forbidden';
-  items: PersonaSummary[];
+  items: Persona[];
   /** Number of the load whose answer is shown. */
   loadNo: number;
+  error?: string;
 }
 
 export type PersonaStore = ReturnType<typeof createPersonaStore>;
 
+interface Dependencies {
+  api: Pick<PersonaApi, 'list'>;
+  canRead: () => boolean;
+}
+
 /** The workspace's personas, shared by all pages. */
-export function createPersonaStore({ api, canRead }: { api: PersonaApi; canRead: () => boolean }) {
+export function createPersonaStore({ api, canRead }: Dependencies) {
   let state: PersonaState = { status: 'idle', items: [], loadNo: 0 };
   let newestLoad = 0;
   let loading = false;
+  /** The running load may have read the list before the latest change, so its answer is discarded. */
+  let outdated = false;
   const listeners = new Set<() => void>();
 
   function set(next: PersonaState) {
@@ -25,12 +33,18 @@ export function createPersonaStore({ api, canRead }: { api: PersonaApi; canRead:
   async function load(loadNo: number) {
     let next: PersonaState;
     try {
-      next = { status: 'ready', items: await api.list(), loadNo };
+      let items: Persona[];
+      do {
+        outdated = false;
+        items = await api.list();
+        if (loadNo !== newestLoad) return;
+      } while (outdated);
+      next = { status: 'ready', items, loadNo };
     } catch (err) {
       if (isAbortError(err)) return;
       if (err instanceof ApiError && err.status === 403) next = { status: 'forbidden', items: [], loadNo };
       // A failed later load keeps the list.
-      else next = state.status === 'ready' ? state : { ...state, status: 'error' };
+      else next = state.status === 'ready' ? state : { ...state, status: 'error', error: errorText(err) };
     }
     if (loadNo !== newestLoad) return;
     loading = false;
@@ -43,10 +57,15 @@ export function createPersonaStore({ api, canRead }: { api: PersonaApi; canRead:
     loading = canRead();
     if (!loading) set({ status: 'forbidden', items: [], loadNo });
     else {
-      if (state.status !== 'ready') set({ ...state, status: 'loading' });
+      if (state.status !== 'ready') set({ ...state, status: 'loading', error: undefined });
       void load(loadNo);
     }
     return loadNo;
+  }
+
+  function change(items: Persona[]) {
+    outdated = true;
+    set({ ...state, items });
   }
 
   return {
@@ -61,5 +80,11 @@ export function createPersonaStore({ api, canRead }: { api: PersonaApi; canRead:
     refresh() {
       if (!loading) reload();
     },
+    /** Adds or replaces a persona, newest first like the server. */
+    put(persona: Persona) {
+      const items = [persona, ...state.items.filter((p) => p.id !== persona.id)];
+      change(items.sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc)));
+    },
+    remove: (id: string) => change(state.items.filter((p) => p.id !== id)),
   };
 }

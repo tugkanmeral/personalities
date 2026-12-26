@@ -75,16 +75,21 @@ export function Menu({ label, trigger, items, header, placement = 'bottom-end' }
       const target = e.target as Node;
       if (!panelRef.current?.contains(target) && !triggerRef.current?.contains(target)) close();
     };
+    const onMove = () => {
+      // The item with the focus goes away. Focus anywhere else stays.
+      if (panelRef.current?.contains(document.activeElement)) triggerRef.current?.focus({ preventScroll: true });
+      close();
+    };
     const onScroll = (e: Event) => {
-      if ((e.target as Node).contains(triggerRef.current)) close();
+      if ((e.target as Node).contains(triggerRef.current)) onMove();
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', close);
+    window.addEventListener('resize', onMove);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', close);
+      window.removeEventListener('resize', onMove);
     };
   }, [opened]);
 

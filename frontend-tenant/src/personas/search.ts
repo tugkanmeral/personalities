@@ -11,7 +11,7 @@ function plain(text: string): string {
 
 /** True if every word of the query occurs in the name, tagline or labels. */
 export function matchesSearch(persona: PersonaSummary, query: string): boolean {
-  const text = plain([persona.name, persona.summaryTagline, ...(persona.labels ?? [])].join(' '));
+  const text = plain([persona.name, persona.summaryTagline, ...persona.labels].join(' '));
   return plain(query)
     .split(/\s+/)
     .every((word) => text.includes(word));

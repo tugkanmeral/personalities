@@ -1,39 +1,8 @@
 import { vi } from 'vitest';
-import type { PersonaApi, PersonaSummary } from '../personas/api';
 import { createPersonaStore } from '../personas/personaStore';
+import { manual, persona } from '../testing';
 import type { ChatApi, ChatDetail, Message, TurnAnswer } from './api';
 import { createChatStore } from './chatStore';
-
-/** Lets everything that waits for an already resolved promise run. */
-export const settle = () => new Promise<void>((resolve) => setTimeout(resolve));
-
-interface Call {
-  args: unknown[];
-  resolve(value: unknown): Promise<void>;
-  reject(error: unknown): Promise<void>;
-}
-
-/** A function whose calls are answered by hand, in any order. */
-function manual() {
-  const calls: Call[] = [];
-  const fn = (...args: unknown[]) =>
-    new Promise<never>((resolve, reject) => {
-      calls.push({
-        args,
-        resolve: (value) => (resolve(value as never), settle()),
-        reject: (error) => (reject(error), settle()),
-      });
-    });
-  return { fn, calls };
-}
-
-export const persona = (id: string): PersonaSummary => ({
-  id,
-  name: id[0].toUpperCase() + id.slice(1),
-  avatarEmoji: '🙂',
-  summaryTagline: `${id} tagline`,
-  labels: [],
-});
 
 export const userMessage = (id: string, content = id): Message => ({ id, role: 'user', content });
 export const answerOf = (id: string, personaId = 'ethan', replyToMessageId?: string): Message => ({
@@ -97,8 +66,7 @@ export function setup({ personas = ['ethan', 'lily'], canRead = true } = {}) {
   const waits = manual();
   const notify = vi.fn();
 
-  const personaApi: PersonaApi = { list: listPersonas.fn };
-  const personaStore = createPersonaStore({ api: personaApi, canRead: () => canRead });
+  const personaStore = createPersonaStore({ api: { list: listPersonas.fn }, canRead: () => canRead });
   const store = createChatStore({
     api: {
       listChats: api.listChats.fn,
@@ -132,7 +100,7 @@ export function setup({ personas = ['ethan', 'lily'], canRead = true } = {}) {
     async open(detail: ChatDetail) {
       store.openChat(detail.id);
       if (canRead && personaStore.getSnapshot().status !== 'ready') {
-        await listPersonas.calls.at(-1)!.resolve(personas.map(persona));
+        await listPersonas.calls.at(-1)!.resolve(personas.map((id) => persona(id)));
       }
       await api.getChat.calls.at(-1)!.resolve(detail);
     },

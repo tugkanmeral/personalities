@@ -1,7 +1,11 @@
 import type { ReactNode } from 'react';
 import { createBrowserRouter, Navigate, type RouteObject } from 'react-router';
+import { ArenaPage } from './arena/ArenaPage';
 import { ConversationPage } from './chat/ConversationPage';
 import { NewChatPage } from './chat/NewChatPage';
+import { PersonaFormPage } from './personas/PersonaFormPage';
+import { PersonaProfilePage } from './personas/PersonaProfilePage';
+import { PersonasPage } from './personas/PersonasPage';
 import { useSession } from './session/SessionProvider';
 import { AppShell } from './shell/AppShell';
 import { landingPath, type PagePath, PAGES } from './shell/pages';
@@ -11,12 +15,20 @@ import { CrashPage, NotFoundPage, NothingAvailablePage, UnbuiltPage } from './sh
 
 const pageElements: Record<PagePath, ReactNode> = {
   '/chat': <NewChatPage />,
-  '/arena': <UnbuiltPage title="Arena" />,
-  '/personas': <UnbuiltPage title="Personas" />,
+  '/arena': <ArenaPage />,
+  '/personas': <PersonasPage />,
   '/overview': <UnbuiltPage title="Overview" />,
   '/settings/packages': <UnbuiltPage title="Packages" />,
   '/settings/team': <UnbuiltPage title="Team" />,
 };
+
+const personaFormPage = (
+  <RequirePermission permission="personas:read">
+    <RequirePermission permission="personas:write">
+      <PersonaFormPage />
+    </RequirePermission>
+  </RequirePermission>
+);
 
 function LandingRedirect() {
   const { hasPermission } = useSession();
@@ -53,6 +65,16 @@ export const router = createBrowserRouter([
             element: (
               <RequirePermission permission="chat:use">
                 <ConversationPage />
+              </RequirePermission>
+            ),
+          },
+          { path: '/personas/new', element: personaFormPage },
+          { path: '/personas/:personaId/edit', element: personaFormPage },
+          {
+            path: '/personas/:personaId',
+            element: (
+              <RequirePermission permission="personas:read">
+                <PersonaProfilePage />
               </RequirePermission>
             ),
           },

@@ -35,7 +35,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
             to={newChat.path}
             end
             onClick={onNavigate}
-            className={`${buttonClass('primary')} w-full max-md:h-11`}
+            className={`${buttonClass('primary')} w-full`}
           >
             <SquarePen aria-hidden />
             {newChat.label}

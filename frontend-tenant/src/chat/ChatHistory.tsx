@@ -62,7 +62,7 @@ export function ChatHistory({ onNavigate, newChatRef }: ChatHistoryProps) {
       {status === 'error' && (
         <div role="alert" className="space-y-2 px-3 py-1.5 text-sm text-text-muted">
           <p>Could not load your chats.</p>
-          <Button size="sm" className="max-md:h-11" onClick={() => store.loadList()}>
+          <Button size="sm" onClick={() => store.loadList()}>
             Try again
           </Button>
         </div>

@@ -7,7 +7,8 @@ const VARIANTS = {
   ghost: 'not-disabled:hover:bg-surface-hover',
   danger: 'bg-danger text-on-accent not-disabled:hover:bg-danger-hover',
 };
-const SIZES = { sm: 'h-9 px-3', md: 'h-10 px-4' };
+/** On phones all are high enough for a finger. */
+const SIZES = { sm: 'h-9 px-3 max-md:h-11', md: 'h-10 px-4 max-md:h-11' };
 
 /** Also for links that look like a button. */
 export function buttonClass(variant: keyof typeof VARIANTS = 'secondary', size: keyof typeof SIZES = 'md') {

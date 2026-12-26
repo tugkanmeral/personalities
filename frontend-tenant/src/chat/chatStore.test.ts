@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '@shared/client';
 import { isStoredIn } from './chatStore';
-import { answerOf, chat, persona, settle, setup, turnAnswer, userMessage } from './testing';
+import { persona, settle } from '../testing';
+import { answerOf, chat, setup, turnAnswer, userMessage } from './testing';
 
 const NETWORK_ERROR = new TypeError('Failed to fetch');
 const ABORTED = new DOMException('Session ended', 'AbortError');

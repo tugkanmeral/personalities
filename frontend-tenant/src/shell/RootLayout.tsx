@@ -1,4 +1,5 @@
 import { Outlet } from 'react-router';
+import { ArenaProvider } from '../arena/ArenaProvider';
 import { ChatProvider } from '../chat/ChatProvider';
 import { PersonasProvider } from '../personas/PersonasProvider';
 import { useSession } from '../session/SessionProvider';
@@ -15,7 +16,9 @@ export function RootLayout() {
     <ToastProvider key={user.id}>
       <PersonasProvider>
         <ChatProvider>
-          <Outlet />
+          <ArenaProvider>
+            <Outlet />
+          </ArenaProvider>
         </ChatProvider>
       </PersonasProvider>
     </ToastProvider>

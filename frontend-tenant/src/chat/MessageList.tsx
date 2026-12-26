@@ -52,7 +52,7 @@ export const MessageList = memo(function MessageList({
             </div>
           )}
           {messages.length === 0 && !turn && (
-            <p className="py-10 text-center text-lg text-text-muted">
+            <p className="py-10 text-center text-lg text-text-muted wrap-anywhere">
               Say hello to {shortNameList(participants.map((p) => p.name))}!
             </p>
           )}
@@ -77,7 +77,7 @@ export const MessageList = memo(function MessageList({
         <Button
           icon={<ArrowDown />}
           onClick={scroll.showNewAnswer}
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full shadow-popover max-md:h-11"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full shadow-popover"
         >
           New answer
         </Button>
@@ -103,7 +103,6 @@ function OlderMessages({ status, onLoad }: { status: OpenChat['older']; onLoad: 
         icon={status === 'loading' ? <Spinner /> : <History />}
         aria-busy={status === 'loading'}
         onClick={onLoad}
-        className="max-md:h-11"
       >
         {failed ? 'Try again' : 'Load older messages'}
       </Button>
