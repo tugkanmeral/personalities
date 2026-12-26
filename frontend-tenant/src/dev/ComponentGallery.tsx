@@ -1,15 +1,19 @@
-import { type FormEvent, type ReactNode, useRef, useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { Copy, Ellipsis, MessagesSquare, Pencil, Plus, Trash2 } from 'lucide-react';
+import { requiredError } from '@shared/validation';
+import { BarTable } from '../overview/BarTable';
 import { usePageTitle } from '../shell/usePageTitle';
 import { Badge } from '../ui/Badge';
 import { Banner } from '../ui/Banner';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { EmptyState } from '../ui/EmptyState';
+import { FormDialog } from '../ui/FormDialog';
 import { IconButton } from '../ui/IconButton';
 import { Menu } from '../ui/Menu';
 import { Select } from '../ui/Select';
 import { Spinner } from '../ui/Spinner';
+import { Switch } from '../ui/Switch';
 import { TextField } from '../ui/TextField';
 import { ToastProvider, useToast } from '../ui/Toast';
 
@@ -22,6 +26,7 @@ export function ComponentGallery() {
         <h1 className="text-2xl font-semibold tracking-tight">Components</h1>
         <Buttons />
         <Fields />
+        <Switches />
         <Dialogs />
         <Menus />
         <Toasts />
@@ -39,6 +44,20 @@ export function ComponentGallery() {
               Something that needs attention, with an action beside it.
             </Banner>
             <Banner tone="danger">Something failed.</Banner>
+          </div>
+        </Section>
+        <Section title="BarTable">
+          <div className="w-full max-w-sm rounded-lg border bg-surface p-5 shadow-card">
+            <BarTable
+              caption="By age"
+              labelHeading="Age"
+              max={400}
+              rows={[
+                { label: '0-12', count: 0 },
+                { label: '13-17', count: 1 },
+                { label: '18-24', count: 400 },
+              ]}
+            />
           </div>
         </Section>
         <Section title="Spinner">
@@ -116,6 +135,18 @@ function Fields() {
   );
 }
 
+function Switches() {
+  const [checked, setChecked] = useState(true);
+  return (
+    <Section title="Switch">
+      <span id="switch-name">Switch</span>
+      <Switch checked={checked} onToggle={() => setChecked(!checked)} labelledBy="switch-name" />
+      <span id="busy-switch-name">Busy switch</span>
+      <Switch checked={false} onToggle={() => {}} labelledBy="busy-switch-name" busy />
+    </Section>
+  );
+}
+
 function Dialogs() {
   const [open, setOpen] = useState<'simple' | 'form' | 'long' | null>(null);
   const close = () => setOpen(null);
@@ -132,7 +163,7 @@ function Dialogs() {
           </div>
         </Dialog>
       )}
-      {open === 'form' && <FormDialog onClose={close} />}
+      {open === 'form' && <SampleForm onClose={close} />}
       {open === 'long' && (
         <Dialog title="Long dialog" size="md" onClose={close} footer={<Button onClick={close}>Done</Button>}>
           {Array.from({ length: 40 }, (_, i) => (
@@ -144,45 +175,21 @@ function Dialogs() {
   );
 }
 
-function FormDialog({ onClose }: { onClose: () => void }) {
+function SampleForm({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState('');
-  const [error, setError] = useState<string>();
-  const [saving, setSaving] = useState(false);
-  const nameRef = useRef<HTMLInputElement>(null);
-
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (!name.trim()) {
-      setError('This field is required.');
-      nameRef.current?.focus();
-      return;
-    }
-    setError(undefined);
-    setSaving(true);
-    setTimeout(() => setSaving(false), 4000);
-  }
-
   return (
-    <Dialog
+    <FormDialog
       title="Form dialog"
+      submitLabel="Save (fails after 4 s)"
       onClose={onClose}
-      busy={saving}
-      initialFocusRef={nameRef}
-      footer={
-        <>
-          <Button onClick={onClose} disabled={saving}>
-            Cancel
-          </Button>
-          <Button type="submit" form="gallery-form" variant="primary" loading={saving}>
-            Save (busy for 4 s)
-          </Button>
-        </>
-      }
+      validate={() => ({ name: requiredError(name) })}
+      onSubmit={() => new Promise((_, reject) => setTimeout(reject, 4000))}
+      errorsOf={() => ({ form: 'The changes could not be saved.' })}
     >
-      <form id="gallery-form" onSubmit={handleSubmit}>
-        <TextField ref={nameRef} label="Name" value={name} onChange={(e) => setName(e.target.value)} error={error} />
-      </form>
-    </Dialog>
+      {(errors) => (
+        <TextField label="Name" value={name} onChange={(e) => setName(e.target.value)} error={errors.name} />
+      )}
+    </FormDialog>
   );
 }
 

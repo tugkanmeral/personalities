@@ -16,7 +16,12 @@ export function useModalDialog({ onClose, busy, initialFocusRef }: ModalDialogOp
     const dialog = ref.current!;
     dialog.showModal();
     initialFocusRef?.current?.focus();
-    return () => dialog.close();
+    return () => {
+      dialog.close();
+      // The opener is gone, or hidden since the window was resized.
+      const { activeElement } = document;
+      if (activeElement === document.body || dialog.contains(activeElement)) document.querySelector('main')?.focus();
+    };
   }, [initialFocusRef]);
 
   // The button that started the work is disabled now; without focus in the dialog, Escape would bypass onKeyDown.

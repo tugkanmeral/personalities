@@ -1,6 +1,7 @@
 import { type RefObject, type UIEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Menu as MenuIcon } from 'lucide-react';
 import { Outlet, useLocation, useNavigationType } from 'react-router';
+import { ChangePasswordDialog } from '../settings/ChangePasswordDialog';
 import { IconButton } from '../ui/IconButton';
 import { Wordmark } from '../ui/Logo';
 import { NavDrawer } from './NavDrawer';
@@ -8,9 +9,15 @@ import { Sidebar } from './Sidebar';
 
 export function AppShell() {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
   useFocusOnPageChange(mainRef);
   const rememberPosition = useScrollPosition(mainRef);
+
+  function openChangePassword() {
+    setDrawerOpen(false);
+    setChangingPassword(true);
+  }
 
   return (
     <div className="flex h-dvh flex-col md:flex-row">
@@ -27,13 +34,14 @@ export function AppShell() {
       </a>
 
       <aside className="hidden w-65 shrink-0 border-r bg-surface-muted md:block">
-        <Sidebar />
+        <Sidebar onChangePassword={openChangePassword} />
       </aside>
       <header className="flex h-14 shrink-0 items-center gap-1 border-b px-2 md:hidden">
         <IconButton label="Open menu" icon={<MenuIcon />} onClick={() => setDrawerOpen(true)} />
         <Wordmark />
       </header>
-      {drawerOpen && <NavDrawer onClose={() => setDrawerOpen(false)} />}
+      {drawerOpen && <NavDrawer onClose={() => setDrawerOpen(false)} onChangePassword={openChangePassword} />}
+      {changingPassword && <ChangePasswordDialog onClose={() => setChangingPassword(false)} />}
 
       {/* relative: otherwise hidden (sr-only) elements in a long page would make the document itself scroll. */}
       <main

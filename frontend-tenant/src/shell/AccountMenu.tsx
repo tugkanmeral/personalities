@@ -1,4 +1,4 @@
-import { ChevronsUpDown, LogOut } from 'lucide-react';
+import { ChevronsUpDown, KeyRound, LogOut } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { useSession } from '../session/SessionProvider';
 import { Menu } from '../ui/Menu';
@@ -9,7 +9,7 @@ function initialsOf(name: string): string {
   return letters.map((w) => Array.from(w)[0].toUpperCase()).join('') || '?';
 }
 
-export function AccountMenu() {
+export function AccountMenu({ onChangePassword }: { onChangePassword: () => void }) {
   const { user, signOut } = useSession();
   const navigate = useNavigate();
   if (!user) return null;
@@ -27,6 +27,7 @@ export function AccountMenu() {
         </div>
       }
       items={[
+        { label: 'Change password', icon: <KeyRound />, onSelect: onChangePassword },
         {
           label: 'Sign out',
           icon: <LogOut />,

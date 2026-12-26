@@ -67,6 +67,15 @@ describe('personaStore', () => {
     expect(names(s)).toEqual(['old', 'new', 'between']);
   });
 
+  it('remembers deleted memories through later loads', async () => {
+    const s = setup();
+    s.personaStore.reload();
+    s.personaStore.removeFact('fact');
+    await s.listPersonas.calls[0].resolve([persona('ethan')]);
+    expect(names(s)).toEqual(['ethan']);
+    expect([...s.personaStore.getSnapshot().deletedFactIds]).toEqual(['fact']);
+  });
+
   it.each(['put', 'remove'] as const)('discards a load that a %s has overtaken and loads again', async (change) => {
     const s = setup({ personas: [] });
     const loadNo = s.personaStore.reload();

@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CircleAlert, CircleCheck, X } from 'lucide-react';
 import { IconButton } from './IconButton';
 
@@ -52,12 +52,28 @@ function ToastCard({ toast, onDismiss }: { toast: ToastMessage; onDismiss: () =>
     return () => clearTimeout(timer);
   }, [stays, onDismiss]);
 
+  // Closing must not lose the focus: it goes back to where it came from.
+  const cardRef = useRef<HTMLDivElement>(null);
+  const cameFromRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const card = cardRef.current!;
+    return () => {
+      if (!card.contains(document.activeElement)) return;
+      cameFromRef.current?.focus();
+      if (card.contains(document.activeElement)) document.querySelector('main')?.focus();
+    };
+  }, []);
+
   const Icon = isError ? CircleAlert : CircleCheck;
   return (
     <div
+      ref={cardRef}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onFocus={() => setFocused(true)}
+      onFocus={(e) => {
+        setFocused(true);
+        if (!e.currentTarget.contains(e.relatedTarget)) cameFromRef.current = e.relatedTarget as HTMLElement | null;
+      }}
       onBlur={() => setFocused(false)}
       className="flex items-center gap-3 rounded-md border bg-surface py-1.5 pr-1.5 pl-4 text-sm shadow-popover"
     >

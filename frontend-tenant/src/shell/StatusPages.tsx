@@ -53,19 +53,6 @@ export function NothingAvailablePage() {
   );
 }
 
-/** Stands in until the real page exists. */
-export function UnbuiltPage({ title }: { title: string }) {
-  usePageTitle(title);
-  return (
-    <div className="mx-auto max-w-4xl px-4 py-8 md:px-8">
-      <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-      <p className="mt-6 rounded-lg border border-dashed border-border-strong px-6 py-16 text-center text-text-muted">
-        This page is not built yet.
-      </p>
-    </div>
-  );
-}
-
 /** Replaces React Router's default, which would show the error and its stack to customers. */
 export function CrashPage() {
   usePageTitle('Something went wrong');

@@ -3,23 +3,26 @@ import { createBrowserRouter, Navigate, type RouteObject } from 'react-router';
 import { ArenaPage } from './arena/ArenaPage';
 import { ConversationPage } from './chat/ConversationPage';
 import { NewChatPage } from './chat/NewChatPage';
+import { OverviewPage } from './overview/OverviewPage';
 import { PersonaFormPage } from './personas/PersonaFormPage';
 import { PersonaProfilePage } from './personas/PersonaProfilePage';
 import { PersonasPage } from './personas/PersonasPage';
 import { useSession } from './session/SessionProvider';
+import { PackagesPage } from './settings/PackagesPage';
+import { TeamPage } from './settings/TeamPage';
 import { AppShell } from './shell/AppShell';
 import { landingPath, type PagePath, PAGES } from './shell/pages';
 import { RequirePermission } from './shell/RequirePermission';
 import { RootLayout } from './shell/RootLayout';
-import { CrashPage, NotFoundPage, NothingAvailablePage, UnbuiltPage } from './shell/StatusPages';
+import { CrashPage, NotFoundPage, NothingAvailablePage } from './shell/StatusPages';
 
 const pageElements: Record<PagePath, ReactNode> = {
   '/chat': <NewChatPage />,
   '/arena': <ArenaPage />,
   '/personas': <PersonasPage />,
-  '/overview': <UnbuiltPage title="Overview" />,
-  '/settings/packages': <UnbuiltPage title="Packages" />,
-  '/settings/team': <UnbuiltPage title="Team" />,
+  '/overview': <OverviewPage />,
+  '/settings/packages': <PackagesPage />,
+  '/settings/team': <TeamPage />,
 };
 
 const personaFormPage = (

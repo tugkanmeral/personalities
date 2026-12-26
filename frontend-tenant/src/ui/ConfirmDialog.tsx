@@ -1,8 +1,10 @@
 import { type ReactNode, useRef, useState } from 'react';
-import { errorText } from '@shared/client';
+import { errorText as defaultErrorText, isAbortError } from '@shared/client';
 import { Banner } from './Banner';
 import { Button } from './Button';
 import { Dialog } from './Dialog';
+import { useToast } from './Toast';
+import { useIsMounted } from './useIsMounted';
 
 interface ConfirmDialogProps {
   title: string;
@@ -11,12 +13,22 @@ interface ConfirmDialogProps {
   /** The dialog closes when this is done and shows the error if it throws. */
   onConfirm: () => Promise<void>;
   onClose: () => void;
+  errorText?: (err: unknown) => string;
 }
 
-export function ConfirmDialog({ title, children, confirmLabel, onConfirm, onClose }: ConfirmDialogProps) {
+export function ConfirmDialog({
+  title,
+  children,
+  confirmLabel,
+  onConfirm,
+  onClose,
+  errorText = defaultErrorText,
+}: ConfirmDialogProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const isMountedRef = useIsMounted();
+  const { showToast } = useToast();
 
   async function confirm() {
     setBusy(true);
@@ -27,6 +39,10 @@ export function ConfirmDialog({ title, children, confirmLabel, onConfirm, onClos
     } catch (err) {
       setError(errorText(err));
       setBusy(false);
+      // The page was left with the Back button.
+      if (!isMountedRef.current && !isAbortError(err)) {
+        showToast({ kind: 'error', text: `${confirmLabel}: ${errorText(err)}` });
+      }
     }
   }
 

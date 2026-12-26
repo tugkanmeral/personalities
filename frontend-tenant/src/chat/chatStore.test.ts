@@ -615,6 +615,27 @@ describe('starting a chat', () => {
   });
 });
 
+describe('personas that disappear', () => {
+  it('leave the selection of a new chat, and its text stays', async () => {
+    const s = setup();
+    s.store.editNewChat({ personaIds: ['ethan', 'lily'], text: 'Hi' });
+    s.personaStore.reload();
+    s.personaStore.reload();
+    await s.listPersonas.calls[1].resolve([persona('lily')]);
+    await s.listPersonas.calls[0].resolve([persona('ethan'), persona('lily')]);
+    expect(s.state.newChat).toMatchObject({ personaIds: ['lily'], text: 'Hi' });
+  });
+
+  it('do not change a chat that is just being created', async () => {
+    const s = setup();
+    s.store.editNewChat({ personaIds: ['ethan'], text: 'Hi' });
+    void s.store.startChat();
+    s.personaStore.reload();
+    await s.listPersonas.calls[0].resolve([]);
+    expect(s.state.newChat).toMatchObject({ personaIds: ['ethan'], text: 'Hi', starting: true });
+  });
+});
+
 describe('connect', () => {
   it('can be repeated', async () => {
     const s = setup();

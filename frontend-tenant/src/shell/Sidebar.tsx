@@ -17,7 +17,12 @@ const ICONS: Record<PagePath, LucideIcon> = {
   '/settings/team': UserRoundCog,
 };
 
-export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+interface SidebarProps {
+  onNavigate?: () => void;
+  onChangePassword: () => void;
+}
+
+export function Sidebar({ onNavigate, onChangePassword }: SidebarProps) {
   const { hasPermission } = useSession();
   const pages = allowedPages(hasPermission);
   const newChat = pages.find((page) => page.path === '/chat');
@@ -71,7 +76,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         {newChat && <ChatHistory onNavigate={onNavigate} newChatRef={newChatRef} />}
       </div>
       <div className="shrink-0 border-t p-2">
-        <AccountMenu />
+        <AccountMenu onChangePassword={onChangePassword} />
       </div>
     </div>
   );

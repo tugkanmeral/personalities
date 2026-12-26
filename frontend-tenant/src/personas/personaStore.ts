@@ -7,6 +7,8 @@ export interface PersonaState {
   /** Number of the load whose answer is shown. */
   loadNo: number;
   error?: string;
+  /** Memories deleted here. A profile that was loaded before must not show them. */
+  deletedFactIds: ReadonlySet<string>;
 }
 
 export type PersonaStore = ReturnType<typeof createPersonaStore>;
@@ -18,20 +20,21 @@ interface Dependencies {
 
 /** The workspace's personas, shared by all pages. */
 export function createPersonaStore({ api, canRead }: Dependencies) {
-  let state: PersonaState = { status: 'idle', items: [], loadNo: 0 };
+  let deletedFactIds: ReadonlySet<string> = new Set();
+  let state: PersonaState = { status: 'idle', items: [], loadNo: 0, deletedFactIds };
   let newestLoad = 0;
   let loading = false;
   /** The running load may have read the list before the latest change, so its answer is discarded. */
   let outdated = false;
   const listeners = new Set<() => void>();
 
-  function set(next: PersonaState) {
-    state = next;
+  function set(next: Omit<PersonaState, 'deletedFactIds'>) {
+    state = { ...next, deletedFactIds };
     for (const listener of [...listeners]) listener();
   }
 
   async function load(loadNo: number) {
-    let next: PersonaState;
+    let next: Parameters<typeof set>[0];
     try {
       let items: Persona[];
       do {
@@ -86,5 +89,9 @@ export function createPersonaStore({ api, canRead }: Dependencies) {
       change(items.sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc)));
     },
     remove: (id: string) => change(state.items.filter((p) => p.id !== id)),
+    removeFact(id: string) {
+      deletedFactIds = new Set(deletedFactIds).add(id);
+      set(state);
+    },
   };
 }

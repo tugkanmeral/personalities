@@ -17,6 +17,8 @@ interface Session extends SessionState {
   /** Throws what api.login throws. */
   signIn(email: string, password: string): Promise<void>;
   signOut(): Promise<void>;
+  /** Throws what api.changePassword throws. */
+  changePassword(current: string, next: string): Promise<void>;
   /** Tries to restore the session again. */
   retry(): void;
 }
@@ -116,6 +118,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Not through admit(): it is the same account, so the workspace stays as it is.
+  const changePassword = useCallback(async (current: string, next: string) => {
+    const { user } = await api.changePassword(current, next);
+    setState((prev) => (prev.user ? { ...prev, user } : prev));
+  }, []);
+
   const clearNotice = useCallback(() => setState((prev) => ({ ...prev, notice: null })), []);
 
   const value = useMemo<Session>(() => {
@@ -126,9 +134,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       hasPermission: (p) => permissions.has(p),
       signIn,
       signOut,
+      changePassword,
       retry: restore,
     };
-  }, [state, clearNotice, signIn, signOut, restore]);
+  }, [state, clearNotice, signIn, signOut, changePassword, restore]);
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

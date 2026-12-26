@@ -33,6 +33,8 @@
   --color-warning: #8A5A00;
   --color-warning-soft: #FBF1DC;
   --color-focus: #4A45C4;
+  /* Only for bars in charts, never for text. */
+  --color-chart: #6A65D8;
   --color-overlay: rgb(31 30 27 / 0.4);
 
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif,

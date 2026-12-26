@@ -22,7 +22,11 @@ export function useCopyPersona() {
     const outcome = await saver.copy(id);
     setCopying(false);
     if (outcome?.kind === 'failed') setError(outcome.text);
-    if (outcome?.kind !== 'saved') return;
+    if (outcome?.kind !== 'saved') {
+      const reason = outcome?.kind === 'failed' ? outcome.text : 'It was deleted in the meantime.';
+      if (outcome && !isMountedRef.current) showToast({ kind: 'error', text: `Copying ${name}: ${reason}` });
+      return;
+    }
     const canEdit = hasPermission('personas:write');
     if (!isMountedRef.current || !canEdit) showToast({ kind: 'success', text: `${name} was copied to your workspace.` });
     if (!isMountedRef.current) return;

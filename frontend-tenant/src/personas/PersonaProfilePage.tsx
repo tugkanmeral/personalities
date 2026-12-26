@@ -16,6 +16,7 @@ import { Menu } from '../ui/Menu';
 import { Spinner } from '../ui/Spinner';
 import { useToast } from '../ui/Toast';
 import { TryAgainButton } from '../ui/TryAgainButton';
+import { useIsMounted } from '../ui/useIsMounted';
 import { canCopyPersona, type MemoryFact, type Persona, personaApi } from './api';
 import { PersonaDetails } from './PersonaDetails';
 import { PersonaMemories } from './PersonaMemories';
@@ -94,8 +95,8 @@ function Profile({ personaId }: { personaId: string }) {
         <PersonaMemories
           personaId={personaId}
           name={persona.name}
-          facts={loaded.facts}
-          onDeleted={(id) => setLoaded({ status: 'ready', facts: loaded.facts.filter((fact) => fact.id !== id) })}
+          facts={loaded.facts.filter((fact) => !state.deletedFactIds.has(fact.id))}
+          onDeleted={store.removeFact}
         />
       )}
     </div>
@@ -217,6 +218,7 @@ function DeletePersonaDialog({ persona: { id, name }, onClose }: { persona: Pers
   const { store } = usePersonas();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const isMountedRef = useIsMounted();
 
   async function confirmDelete() {
     try {
@@ -227,7 +229,7 @@ function DeletePersonaDialog({ persona: { id, name }, onClose }: { persona: Pers
     }
     store.remove(id);
     // At once, so that this page does not flash "Persona not found".
-    navigate('/personas', { replace: true, flushSync: true });
+    if (isMountedRef.current) navigate('/personas', { replace: true, flushSync: true });
     showToast({ kind: 'success', text: `${name} was deleted.` });
   }
 
