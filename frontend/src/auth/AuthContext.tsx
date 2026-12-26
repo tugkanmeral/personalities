@@ -1,8 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import * as api from '../api/client';
+import * as api from '@shared/client';
+import { Permission } from '@shared/permissions';
+import { AuthUser, Tenant } from '@shared/types';
 import { Notice } from '../components/ui';
-import { AuthUser, Tenant } from '../types';
-import { Permission } from './permissions';
 
 export type AuthStatus = 'loading' | 'anonymous' | 'authenticated' | 'unavailable';
 

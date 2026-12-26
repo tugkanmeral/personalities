@@ -11,8 +11,8 @@ import {
   Tag,
   Users,
 } from 'lucide-react';
-import { apiFetch, isAbortError } from './api/client';
-import { DemographicsDashboard, TokenUsageDashboard, DashboardCacheInfo } from './types';
+import { apiFetch, isAbortError } from '@shared/client';
+import { DemographicsDashboard, TokenUsageDashboard, DashboardCacheInfo } from '@shared/types';
 
 // Validated categorical slots (dark surface): colors follow the entity, never its rank.
 const GENDER_COLORS: Record<string, string> = {

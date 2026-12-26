@@ -38,8 +38,8 @@ Before modifying C# classes, decide which extension mechanism fits the request:
 1. Add the corresponding placeholder to `backend/Prompts/system-prompt-template.md` and bind it in `backend/Services/PersonaCompilerService.cs`.
 2. **CRITICAL GUARDRAIL:** Frame the factor as a *psychological/developmental trait* of the character, **NEVER** as a hardcoded `if/else` rule that dictates specific answers to specific questions.
 
-### Step 3: Update TypeScript Types & Studio UI (`frontend/src/types.ts` & `App.tsx`)
-1. Add the field to the matching interface in `frontend/src/types.ts` and `DEFAULT_NEW_PERSONA` in `frontend/src/App.tsx`.
+### Step 3: Update TypeScript Types & Studio UI (`frontend-shared/types.ts` & `App.tsx`)
+1. Add the field to the matching interface in `frontend-shared/types.ts` and `DEFAULT_NEW_PERSONA` in `frontend/src/App.tsx`.
 2. Render the input control (dropdown, slider, or tag selector) in the Studio tab of `frontend/src/App.tsx`, inside the `fieldset` that disables the form for read-only personas.
 3. Keep the `useEffect` for `/api/personas/preview-compile` restricted to `if (activeTab !== 'studio') return;` and to editable personas of callers with `personas:inspect` (`if (!canInspectPersonas || !canEditCurrent) return;`). Never show compiled output (`SynthesizedProfile`, `CompiledSystemPromptMd`) to tenants.
 

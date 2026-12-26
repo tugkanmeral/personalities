@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
 import { KeyRound, LogOut } from 'lucide-react';
+import { UserRole } from '@shared/types';
 import { useAuth } from '../auth/AuthContext';
 import { ChangePasswordModal } from '../auth/ChangePasswordModal';
-import { UserRole } from '../types';
 import { useDismiss } from './ui';
 
 const ROLE_LABELS: Record<UserRole, string> = {

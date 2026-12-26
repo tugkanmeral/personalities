@@ -4,7 +4,7 @@ using Personalities.Api.Tests.Infrastructure;
 
 namespace Personalities.Api.Tests.Endpoints;
 
-/// <summary>The real answers against frontend/src/types.ts, which the UI trusts without checking.</summary>
+/// <summary>The real answers against frontend-shared/types.ts, which the UI trusts without checking.</summary>
 [Collection(LlmEndpointsCollection.Name)]
 public class FrontendContractTests
 {

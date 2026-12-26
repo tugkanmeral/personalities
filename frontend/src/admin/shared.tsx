@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { apiJson, errorText, isAbortError } from '../api/client';
+import { apiJson, errorText, isAbortError } from '@shared/client';
 import { ErrorBanner, Modal } from '../components/ui';
-
-export const MIN_PASSWORD_LENGTH = 10;
 
 export const secondaryButtonClass =
   'px-4 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg transition';
@@ -344,21 +342,4 @@ export function CheckboxField({ label, checked, onChange, disabled, title }: Che
       {label}
     </label>
   );
-}
-
-/** Light check only; the server decides what a valid address is. */
-export function emailError(email: string): string | undefined {
-  return /^[^\s@]+@[^\s@]+$/.test(email.trim()) ? undefined : 'Enter a valid email address.';
-}
-
-export function passwordError(password: string): string | undefined {
-  return password.length >= MIN_PASSWORD_LENGTH ? undefined : `Use at least ${MIN_PASSWORD_LENGTH} characters.`;
-}
-
-export function requiredError(value: string): string | undefined {
-  return value.trim() ? undefined : 'This field is required.';
-}
-
-export function hasErrors(errors: object): boolean {
-  return Object.values(errors).some(Boolean);
 }

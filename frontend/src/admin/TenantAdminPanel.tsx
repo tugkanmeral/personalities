@@ -1,23 +1,20 @@
 import { useState } from 'react';
 import { Building2, KeyRound, Package, Pencil, RotateCcw, UserMinus, UserPlus, Users } from 'lucide-react';
-import { ApiError, apiJson, apiVoid, errorText, isAbortError } from '../api/client';
+import { ApiError, apiJson, apiVoid, errorText, isAbortError } from '@shared/client';
+import { formatDate, plural } from '@shared/text';
+import { TenantPackage, TenantUser } from '@shared/types';
+import { emailError, hasErrors, passwordError, requiredError } from '@shared/validation';
 import { useAuth } from '../auth/AuthContext';
 import { Field, Notice } from '../components/ui';
-import { formatDate, plural } from '../text';
-import { TenantPackage, TenantUser } from '../types';
 import { PasswordField } from './PasswordField';
 import {
   AdminCard,
   Badge,
   CheckboxField,
-  emailError,
   FormModal,
-  hasErrors,
   IconButton,
   ListStates,
-  passwordError,
   primaryButtonClass,
-  requiredError,
   SelectField,
   Switch,
   usePendingKeys,

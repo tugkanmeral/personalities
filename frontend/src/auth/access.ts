@@ -1,5 +1,4 @@
-import { PersonaCharacter, PersonaMemoryFact } from '../types';
-import { Permission } from './permissions';
+import { Permission } from '@shared/permissions';
 
 // Which parts of the UI a caller sees. This is convenience only: the backend enforces every rule.
 
@@ -24,17 +23,4 @@ const LANDING_ORDER: TabId[] = ['dashboard', 'chat', 'arena', 'studio', 'tenant-
 
 export function defaultTab(tabs: TabId[]): TabId | null {
   return LANDING_ORDER.find((tab) => tabs.includes(tab)) ?? null;
-}
-
-/** A saved persona without an explicit isReadOnly: false counts as read-only. */
-export function canEditPersona(has: Has, p: PersonaCharacter): boolean {
-  return has('personas:write') && (!p.id || p.isReadOnly === false);
-}
-
-export function canClonePersona(has: Has, p: PersonaCharacter): boolean {
-  return has('personas:clone') && !!p.id && p.isReadOnly === true;
-}
-
-export function canDeleteFact(has: Has, userId: string, fact: PersonaMemoryFact): boolean {
-  return has('memories:manage') || fact.ownerUserId === userId;
 }

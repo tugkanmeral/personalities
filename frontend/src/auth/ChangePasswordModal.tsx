@@ -1,9 +1,8 @@
 import React, { useState } from 'react';
-import { ApiError, isAbortError } from '../api/client';
+import { ApiError, isAbortError } from '@shared/client';
+import { MIN_PASSWORD_LENGTH } from '@shared/validation';
 import { ErrorBanner, Field, Modal } from '../components/ui';
 import { useAuth } from './AuthContext';
-
-const MIN_PASSWORD_LENGTH = 10;
 
 interface FormErrors {
   current?: string;

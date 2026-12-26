@@ -1,4 +1,4 @@
-import { AuthSession } from '../types';
+import { AuthSession } from './types';
 
 // Single entry point for every backend call. The access token, the selected tenant and the request
 // epoch live only in this module's memory: never in React state, window, localStorage or sessionStorage.

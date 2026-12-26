@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { RotateCw } from 'lucide-react';
-import { ApiError } from '../api/client';
+import { ApiError } from '@shared/client';
 import { ErrorBanner, Field, LogoTile } from '../components/ui';
 import { useAuth } from './AuthContext';
 

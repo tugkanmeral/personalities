@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace Personalities.Api.Tests.Infrastructure;
 
 /// <summary>
-/// Reads the interfaces of frontend/src/types.ts and compares real answers with them. Understands what that file
+/// Reads the interfaces of frontend-shared/types.ts and compares real answers with them. Understands what that file
 /// uses: named interfaces, extends, arrays, unions, literals and Record&lt;string, T&gt;; anything else throws.
 /// </summary>
 public sealed class TypeScriptTypes
@@ -15,7 +15,7 @@ public sealed class TypeScriptTypes
     private readonly Dictionary<string, string> _aliases = new();
 
     public static TypeScriptTypes OfFrontend() => new(File.ReadAllText(Path.GetFullPath(
-        Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "frontend", "src", "types.ts"))));
+        Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "frontend-shared", "types.ts"))));
 
     public TypeScriptTypes(string source)
     {

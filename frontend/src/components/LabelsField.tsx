@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { toKebabCase } from '../text';
-import { PersonaPackage } from '../types';
+import { toKebabCase } from '@shared/text';
+import { PersonaPackage } from '@shared/types';
 
 interface LabelsFieldProps {
   labels: string[];

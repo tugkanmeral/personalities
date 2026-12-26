@@ -31,19 +31,8 @@ import {
   CopyPlus,
   Eye,
 } from 'lucide-react';
-import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
-import { FormModal } from './admin/shared';
-import { TenantAdminPanel } from './admin/TenantAdminPanel';
-import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from './api/client';
-import { canClonePersona, canDeleteFact, canEditPersona, defaultTab, TabId, visibleTabs } from './auth/access';
-import { AuthProvider, useAuth } from './auth/AuthContext';
-import { AuthSplash, LoginPage } from './auth/LoginPage';
-import { LabelsField } from './components/LabelsField';
-import { ReadOnlyBadge } from './components/ReadOnlyBadge';
-import { TenantSwitcher } from './components/TenantSwitcher';
-import { Notice, NoticeToast } from './components/ui';
-import { UserMenu } from './components/UserMenu';
-import { Dashboard } from './Dashboard';
+import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from '@shared/client';
+import { canClonePersona, canDeleteFact, canEditPersona } from '@shared/personaAccess';
 import {
   ArenaAskResponse,
   ChatMessage,
@@ -57,7 +46,19 @@ import {
   PersonaMemoryFact,
   PersonaPackage,
   SystemStatus,
-} from './types';
+} from '@shared/types';
+import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
+import { FormModal } from './admin/shared';
+import { TenantAdminPanel } from './admin/TenantAdminPanel';
+import { defaultTab, TabId, visibleTabs } from './auth/access';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { AuthSplash, LoginPage } from './auth/LoginPage';
+import { LabelsField } from './components/LabelsField';
+import { ReadOnlyBadge } from './components/ReadOnlyBadge';
+import { TenantSwitcher } from './components/TenantSwitcher';
+import { Notice, NoticeToast } from './components/ui';
+import { UserMenu } from './components/UserMenu';
+import { Dashboard } from './Dashboard';
 
 const CHAT_MESSAGES_PAGE_SIZE = 10;
 
