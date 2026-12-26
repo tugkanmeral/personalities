@@ -27,19 +27,20 @@ public sealed class TypeScriptTypes
 
         foreach (Match match in Regex.Matches(source, @"export interface (\w+)(?: extends (\w+))? \{([^}]*)\}"))
         {
-            var fields = match.Groups[2].Success ? _interfaces[match.Groups[2].Value].ToList() : [];
-            fields.AddRange(match.Groups[3].Value.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            var inherited = match.Groups[2].Success ? _interfaces[match.Groups[2].Value] : [];
+            var own = match.Groups[3].Value.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .Select(line => Regex.Match(line, @"^(\w+)(\??): (.+)$"))
                 .Select(f => f.Success
                     ? new Field(f.Groups[1].Value, f.Groups[2].Length > 0, f.Groups[3].Value)
-                    : throw new NotSupportedException($"A field of {match.Groups[1].Value} was not understood.")));
-            _interfaces[match.Groups[1].Value] = fields;
+                    : throw new NotSupportedException($"A field of {match.Groups[1].Value} was not understood."))
+                .ToList();
+            _interfaces[match.Groups[1].Value] = [.. inherited.ExceptBy(own.Select(f => f.Name), f => f.Name), .. own];
         }
     }
 
     /// <summary>
-    /// Every way in which the JSON breaks the type. A null in an optional field is accepted: the API writes null
-    /// where TypeScript leaves the field out, and the UI treats both alike.
+    /// Every way in which the JSON breaks the type, including properties the type does not have. A null in an optional
+    /// field is accepted: the API writes null where TypeScript leaves the field out, and the UI treats both alike.
     /// </summary>
     public List<string> Mismatches(string type, JsonElement json)
     {
@@ -106,6 +107,9 @@ public sealed class TypeScriptTypes
                     problems.Add($"{at}.{field.Name} is missing");
                 }
             }
+
+            problems.AddRange(json.EnumerateObject().Select(p => p.Name).Except(fields.Select(f => f.Name))
+                .Select(name => $"{at}.{name} is not in {type}"));
         }
         else
         {

@@ -4,7 +4,10 @@ using Personalities.Api.Tests.Infrastructure;
 
 namespace Personalities.Api.Tests.Endpoints;
 
-/// <summary>The real answers against frontend-shared/types.ts, which the UI trusts without checking.</summary>
+/// <summary>
+/// The real answers against frontend-shared/types.ts, which the UI trusts without checking. TenantAnswerTests covers
+/// the routes that tenants may call.
+/// </summary>
 [Collection(LlmEndpointsCollection.Name)]
 public class FrontendContractTests
 {
@@ -36,6 +39,22 @@ public class FrontendContractTests
         Assert.Single(Check("UserRole", "\"admin\""));
         Assert.Empty(Check("AgeSummary | null", "null"));
         Assert.Contains("TenantPackage.key is missing", Check("TenantPackage", "{}")); // inherited
+        Assert.Equal(["LabelCount.model is not in LabelCount"], Check("LabelCount", """{"label":"x","count":1,"model":"m"}"""));
+    }
+
+    [Fact]
+    public void Checker_LetsAnExtensionReplaceAnInheritedField()
+    {
+        var types = new TypeScriptTypes("""
+            export interface Item { id: string; }
+            export interface PlatformItem extends Item { tokens: number; }
+            export interface Page { items: Item[]; }
+            export interface PlatformPage extends Page { items: PlatformItem[]; }
+            """);
+        var json = JsonDocument.Parse("""{"items":[{"id":"a","tokens":1}]}""").RootElement;
+
+        Assert.Empty(types.Mismatches("PlatformPage", json));
+        Assert.Equal(["Page.items[0].tokens is not in Item"], types.Mismatches("Page", json));
     }
 
     [Fact]
@@ -48,7 +67,6 @@ public class FrontendContractTests
         AssertIs("AuthSession", await _app.Api.LoginGodAsync());
         AssertIs("AuthSession", await _app.Api.Client.RefreshAsync(login.RefreshToken));
         AssertIs("AuthUser", await _app.Api.Client.MeAsync(login.AccessToken));
-        var manager = new Caller(account.Id, login.AccessToken);
 
         var key = AssertIs("PersonaPackage", await _app.PostAsync(god, "/api/packages", new
         {
@@ -71,65 +89,49 @@ public class FrontendContractTests
         AssertIs("TenantUser", await _app.PostAsync(god, $"/api/tenants/{tenant}/managers",
             new { email = TestSecrets.NewEmail("m"), displayName = "M", password = TestSecrets.NewPassword() }));
 
-        Assert.NotEmpty(AssertIs("TenantPackage[]", await _app.GetAsync(manager, "/api/tenant/packages")).EnumerateArray());
-        AssertIs("TenantPackage", await _app.PutAsync(manager, $"/api/tenant/packages/{key}", new { enabled = true }));
-
-        var user = AssertIs("TenantUser", await _app.PostAsync(manager, "/api/users",
-            new { email = TestSecrets.NewEmail("u"), displayName = "U", password = TestSecrets.NewPassword(), role = "user" })).Text("id");
-        AssertIs("TenantUser", await _app.PutAsync(manager, $"/api/users/{user}", new { displayName = "U", role = "manager", isActive = false }));
-        AssertIs("TenantUser", await _app.PostAsync(manager, $"/api/users/{user}/reset-password", new { newPassword = TestSecrets.NewPassword() }));
-        AssertIs("TenantUser[]", await _app.GetAsync(manager, "/api/users"));
-
         AssertIs("SystemStatus", await _app.GetAsync(god, "/api/status"));
-        AssertIs("SystemStatus", await _app.GetAsync(manager, "/api/status"));
-        AssertIs("FactorCatalog", await _app.GetAsync(manager, "/api/factors/catalog"));
     }
 
     [Fact]
-    public async Task WorkspaceAnswers_MatchTheFrontendTypes()
+    public async Task EmptyWorkspace_MatchesTheFrontendTypes()
+    {
+        var tenant = await _app.AddTenantAsync();
+        var manager = await _app.AddUserAsync(tenant, Roles.Manager);
+
+        AssertIs("DemographicsDashboard", await _app.GetAsync(manager, "/api/dashboard/demographics"));
+        AssertIs("TokenUsageDashboard", await _app.GetAsync(manager, "/api/dashboard/token-usage"));
+        AssertIs("PlatformDemographicsDashboard", await _app.GetAsync(_app.God.In(tenant), "/api/dashboard/demographics"));
+        AssertIs("PlatformTokenUsageDashboard", await _app.GetAsync(_app.God.In(tenant), "/api/dashboard/token-usage"));
+    }
+
+    [Fact]
+    public async Task PlatformOnlyRoutes_MatchTheFrontendTypes()
+    {
+        AssertIs("PlatformPersonaCharacter", await _app.PostAsync(_app.God, "/api/personas/preview-compile", new { name = "Preview" }));
+
+        var god = _app.God.In(await _app.AddTenantAsync());
+        var chat = await _app.StartChatAsync(god, [await _app.AddPersonaAsync(god)]);
+        ApiAssert.Ok(await _app.SayAsync(god, chat, "Hello"));
+        ApiAssert.Ok(await _app.SayAsync(god, chat, "Hello again"));
+        var compacted = AssertIs("PlatformChatSession", await _app.PostAsync(god, $"/api/chat/sessions/{chat}/compact"));
+        Assert.Equal("A summary.", compacted.Text("rollingSummary"));
+    }
+
+    /// <summary>Optional in types.ts, but a persona without them is locked in the UI.</summary>
+    [Fact]
+    public async Task Personas_SayWhetherTheyCanBeChanged()
     {
         var package = await _app.AddPackageAsync();
         var tenant = await _app.AddTenantAsync([package]);
         var (manager, user) = (await _app.AddUserAsync(tenant, Roles.Manager), await _app.AddUserAsync(tenant));
-
-        // An empty workspace first: that is where optional parts are missing
-        AssertIs("DemographicsDashboard", await _app.GetAsync(await _app.AddUserAsync(await _app.AddTenantAsync(), Roles.Manager),
-            "/api/dashboard/demographics"));
-        AssertIs("TokenUsageDashboard", await _app.GetAsync(manager, "/api/dashboard/token-usage"));
-
         var persona = await _app.AddGlobalPersonaAsync(package);
-        var own = AssertPersona(await _app.PostAsync(manager, "/api/personas", new
-        {
-            name = "Own", labels = new[] { "x" }, customFactors = new[] { new { key = "k", label = "L", value = "V" } }
-        }), readOnly: false).Text("id");
+
+        var own = AssertPersona(await _app.PostAsync(manager, "/api/personas", new { name = "Own" }), readOnly: false).Text("id");
         AssertPersona(await _app.PostAsync(manager, "/api/personas", new { id = own, name = "Own again" }), readOnly: false);
         AssertPersona(await _app.PostAsync(manager, $"/api/personas/{persona}/clone"), readOnly: false);
         AssertPersona(await _app.GetAsync(user, $"/api/personas/{persona}"), readOnly: true);
-        AssertIs("PersonaCharacter", await _app.PostAsync(_app.God, "/api/personas/preview-compile", new { name = "Preview" }));
-
-        _app.Llm.Reply = call => Task.FromResult(call.IsCompaction ? LlmStub.Summary("S") : LlmStub.Say("Noted.", "A fact."));
-        AssertIs("ArenaAskResponse", await _app.PostAsync(user, "/api/arena/ask",
-            new { personaIds = new[] { persona, own }, question = "?", options = new[] { "A", "B" } }));
-        var chat = AssertIs("ChatSession", await _app.PostAsync(user, "/api/chat/sessions", new { personaIds = new[] { persona, own } })).Text("id");
-        var turn = AssertIs("ChatMessageTurnResponse", await _app.SayAsync(user, chat, "Hello"));
-        Assert.NotEmpty(turn.Items("newlyLearnedFacts"));
-        AssertIs("ChatMessageTurnResponse", await _app.SayAsync(user, chat, "Hello again"));
-        AssertIs("ChatSession", await _app.PostAsync(user, $"/api/chat/sessions/{chat}/compact"));
-        AssertIs("ChatSession", await _app.GetAsync(user, $"/api/chat/sessions/{chat}"));
-        AssertIs("ChatSession[]", await _app.GetAsync(user, "/api/chat/sessions"));
-        AssertIs("ChatMessagesPageResponse", await _app.GetAsync(user, $"/api/chat/sessions/{chat}/messages?limit=2"));
-        var list = AssertIs("PersonaCharacter[]", await _app.GetAsync(user, "/api/personas"));
-        Assert.Contains(list.EnumerateArray(), p => p.Items("memoryFacts").Length > 0);
-
-        _app.Llm.Reply = _ => throw new LlmFailure(500, "down");
-        AssertIs("ArenaAskResponse", await _app.PostAsync(user, "/api/arena/ask", new { personaIds = new[] { persona }, question = "?" }));
-        Assert.NotEmpty(AssertIs("ChatMessageTurnResponse", await _app.SayAsync(user, chat, "Fails")).Items("errors"));
-
-        AssertIs("DemographicsDashboard", await _app.GetAsync(manager, "/api/dashboard/demographics"));
-        Assert.NotEmpty(AssertIs("TokenUsageDashboard", await _app.GetAsync(manager, "/api/dashboard/token-usage")).Items("sessions"));
     }
 
-    // Optional in types.ts, but a persona without them is locked in the UI
     private static JsonElement AssertPersona(ApiResult result, bool readOnly)
     {
         var persona = AssertIs("PersonaCharacter", result);

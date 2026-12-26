@@ -28,9 +28,12 @@ export function LoginPage() {
     setError(null);
     try {
       await login(email.trim(), password);
+      // A tenant account is refused without an error, and this page stays.
+      setPassword('');
     } catch (err) {
       setError(loginErrorText(err));
       if (err instanceof ApiError && err.status === 401) setPassword('');
+    } finally {
       setSubmitting(false);
     }
   }
@@ -56,6 +59,11 @@ export function LoginPage() {
               }`}
             >
               {notice.text}
+              {notice.link && (
+                <a href={notice.link.href} className="block mt-1.5 font-semibold underline">
+                  {notice.link.label}
+                </a>
+              )}
             </div>
           )
         )}
@@ -89,7 +97,7 @@ export function LoginPage() {
           </button>
         </form>
 
-        <p className="text-[11px] text-slate-500 text-center">Ask your workspace manager if you need access.</p>
+        <p className="text-[11px] text-slate-500 text-center">Platform admins only.</p>
       </div>
     </div>
   );

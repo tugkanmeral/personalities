@@ -32,44 +32,45 @@ public class DashboardIsolationTests
     {
         var package = await _app.AddPackageAsync();
         var (a, b) = (await _app.AddTenantAsync([package]), await _app.AddTenantAsync([package]));
-        var (inA, inB) = (await _app.AddUserAsync(a, Roles.Manager), await _app.AddUserAsync(b, Roles.Manager));
+        var inA = await _app.AddUserAsync(a, Roles.Manager);
 
-        async Task<(int Total, bool FromCache)> PersonasAsync(Caller caller)
+        // Read as god, who shares the cache of the tenant's users and is told where the numbers come from
+        async Task<(int Total, bool FromCache)> PersonasAsync(string tenant)
         {
-            var dashboard = await _app.ReadAsync(caller, Demographics);
+            var dashboard = await _app.ReadAsync(_app.God.In(tenant), Demographics);
             return (dashboard.Number("totalPersonas"), FromCache(dashboard));
         }
 
-        Assert.Equal((0, false), await PersonasAsync(inA));
-        Assert.Equal((0, false), await PersonasAsync(inB));
+        Assert.Equal((0, false), await PersonasAsync(a));
+        Assert.Equal((0, false), await PersonasAsync(b));
 
         var own = await _app.AddPersonaAsync(inA);
-        Assert.Equal((1, false), await PersonasAsync(inA));
-        Assert.Equal((0, true), await PersonasAsync(inB));
+        Assert.Equal((1, false), await PersonasAsync(a));
+        Assert.Equal((0, true), await PersonasAsync(b));
 
         await _app.AddGlobalPersonaAsync(package);
-        Assert.Equal((2, false), await PersonasAsync(inA));
-        Assert.Equal((1, false), await PersonasAsync(inB));
+        Assert.Equal((2, false), await PersonasAsync(a));
+        Assert.Equal((1, false), await PersonasAsync(b));
 
         // Chats, arena rounds and their deletion
-        async Task<(int Chats, int Arena, bool FromCache)> UsageAsync(Caller caller)
+        async Task<(int Chats, int Arena, bool FromCache)> UsageAsync(string tenant)
         {
-            var dashboard = await _app.ReadAsync(caller, TokenUsage);
+            var dashboard = await _app.ReadAsync(_app.God.In(tenant), TokenUsage);
             return (dashboard.Number("sessionCount"), dashboard.Number("arenaSessionCount"), FromCache(dashboard));
         }
 
-        Assert.Equal((0, 0, false), await UsageAsync(inA));
-        Assert.Equal((0, 0, false), await UsageAsync(inB));
+        Assert.Equal((0, 0, false), await UsageAsync(a));
+        Assert.Equal((0, 0, false), await UsageAsync(b));
         var chat = await _app.StartChatAsync(inA, [own]);
-        Assert.Equal((1, 0, false), await UsageAsync(inA));
+        Assert.Equal((1, 0, false), await UsageAsync(a));
         ApiAssert.Ok(await _app.PostAsync(inA, "/api/arena/ask", new { personaIds = new[] { own }, question = "?" }));
-        Assert.Equal((1, 1, false), await UsageAsync(inA));
+        Assert.Equal((1, 1, false), await UsageAsync(a));
         await _app.DeleteAsync(inA, $"/api/chat/sessions/{chat}");
-        Assert.Equal((0, 1, false), await UsageAsync(inA));
+        Assert.Equal((0, 1, false), await UsageAsync(a));
 
         // A refresh forced by one tenant is not a way to load the database for all
         ApiAssert.Ok(await _app.GetAsync(inA, TokenUsage + "?refresh=true"));
-        Assert.Equal((0, 0, true), await UsageAsync(inB));
+        Assert.Equal((0, 0, true), await UsageAsync(b));
     }
 
     [Fact]
@@ -99,19 +100,22 @@ public class DashboardIsolationTests
         }
 
         // Asked twice in turn: whoever fills the cache must not decide what the next caller reads
-        foreach (var (caller, title) in new[]
-                 {
-                     (manager, "TITLE-MANAGER"), (_app.God.In(a), "TITLE-GOD"),
-                     (manager, "TITLE-MANAGER"), (_app.God.In(a), "TITLE-GOD")
-                 })
+        foreach (var caller in new[] { manager, _app.God.In(a), manager, _app.God.In(a) })
         {
             var usage = await _app.ReadAsync(caller, TokenUsage);
             Assert.Equal(3, usage.Number("sessionCount"));
+            Assert.Equal(8, usage.Number("messageCount"));
             Assert.Equal(1, usage.Number("arenaSessionCount"));
+            if (caller == manager)
+            {
+                Assert.Equal(3, usage.EnumerateObject().Count()); // no tokens and no chat titles
+                continue;
+            }
+
             Assert.Equal(4, usage.Number("assistantReplyCount"));
             Assert.Equal(4 * LlmStub.PromptTokens, usage.GetProperty("totals").Number("inputTokens"));
             Assert.Equal(4 * LlmStub.CompletionTokens, usage.GetProperty("totals").Number("outputTokens"));
-            Assert.Equal(["1-on-1 chat", "1-on-1 chat", title],
+            Assert.Equal(["1-on-1 chat", "1-on-1 chat", "TITLE-GOD"],
                 usage.Items("sessions").Select(s => s.Text("title")).Order(StringComparer.Ordinal));
             Assert.DoesNotContain(user.UserId, usage.ToString());
         }
@@ -131,17 +135,20 @@ public class DashboardIsolationTests
         await _app.AddGlobalPersonaAsync(unlisted);
         var tenant = await _app.AddTenantAsync([package]);
 
-        // God fills both caches first
+        // God fills the platform's cache, the manager the tenant's
         Assert.Contains(unlisted, (await _app.GetAsync(_app.God, Demographics)).Body);
-        var asTenant = await _app.ReadAsync(_app.God.In(tenant), Demographics);
-        var platformManager = await _app.ReadAsync(await _app.AddUserAsync(SystemTenant.Id, Roles.Manager), Demographics);
         var forManager = await _app.ReadAsync(await _app.AddUserAsync(tenant, Roles.Manager), Demographics);
+        var asTenant = await _app.ReadAsync(_app.God.In(tenant), Demographics);
 
         Assert.Equal(1, asTenant.Number("totalPersonas"));
         Assert.Equal([package], asTenant.Items("availableLabels").Select(l => l.Text("label")));
-        Assert.True(FromCache(forManager));
+        Assert.True(FromCache(asTenant));
         Assert.Equal(1, forManager.Number("totalPersonas"));
-        Assert.False(FromCache(platformManager));
+
+        // A manager of the system tenant does not share god's view of the platform
+        var ofSystemTenant = await _app.Host.Get<DashboardService>().GetDemographicsAsync(Scope(SystemTenant.Id), null);
+        Assert.False(ofSystemTenant.Cache.ServedFromCache);
+        var platformManager = await _app.ReadAsync(await _app.AddUserAsync(SystemTenant.Id, Roles.Manager), Demographics);
         Assert.DoesNotContain("pack-", platformManager.ToString());
     }
 

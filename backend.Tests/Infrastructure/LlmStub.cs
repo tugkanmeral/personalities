@@ -34,13 +34,9 @@ public sealed class LlmStub : IAsyncDisposable
     private readonly HttpListener _listener = new();
     private readonly Task _loop;
     private readonly ConcurrentQueue<LlmCall> _calls = new();
-    private int _modelListRequests;
 
     public string BaseUrl { get; }
     public IReadOnlyList<LlmCall> Calls => _calls.ToArray();
-
-    /// <summary>How often the application asked for the installed models.</summary>
-    public int ModelListRequests => Volatile.Read(ref _modelListRequests);
 
     public Func<LlmCall, Task<string>> Reply { get; set; } = DefaultReply;
 
@@ -131,7 +127,6 @@ public sealed class LlmStub : IAsyncDisposable
             object answer;
             if (context.Request.HttpMethod == "GET")
             {
-                Interlocked.Increment(ref _modelListRequests);
                 answer = new { models = new[] { new { name = "stub-model" } } }; // /api/tags
             }
             else

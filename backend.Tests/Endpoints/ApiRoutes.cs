@@ -4,9 +4,8 @@ using Personalities.Api.Tests.Infrastructure;
 
 namespace Personalities.Api.Tests.Endpoints;
 
-/// <param name="Permission">Null when the route needs a login only.</param>
 /// <param name="Roles">Who may call it by default, written down here and not derived from the product.</param>
-public sealed record ApiRoute(string Method, string Path, string? Permission, params string[] Roles)
+public sealed record ApiRoute(string Method, string Path, string Permission, params string[] Roles)
 {
     /// <summary>A call that changes nothing: the ids do not exist and the body is empty.</summary>
     public Task<ApiResult> CallAsync(ApiClient client, string? token) => client.SendAsync(
@@ -27,7 +26,7 @@ public static class ApiRoutes
 
     public static readonly IReadOnlyList<ApiRoute> All =
     [
-        new("GET", "/api/status", null, Everybody),
+        new("GET", "/api/status", Permissions.SystemLlmConfig, OnlyGod),
         new("GET", "/api/dashboard/demographics", Permissions.DashboardRead, Managers),
         new("GET", "/api/dashboard/token-usage", Permissions.DashboardRead, Managers),
 
@@ -47,7 +46,7 @@ public static class ApiRoutes
         new("DELETE", "/api/chat/sessions/{id}", Permissions.ChatUse, Everybody),
         new("GET", "/api/chat/sessions/{id}/messages", Permissions.ChatUse, Everybody),
         new("POST", "/api/chat/sessions/{id}/messages", Permissions.ChatUse, Everybody),
-        new("POST", "/api/chat/sessions/{id}/compact", Permissions.ChatUse, Everybody),
+        new("POST", "/api/chat/sessions/{id}/compact", Permissions.SystemLlmConfig, OnlyGod),
 
         new("GET", "/api/tenants", Permissions.TenantsManage, OnlyGod),
         new("POST", "/api/tenants", Permissions.TenantsManage, OnlyGod),
@@ -72,7 +71,7 @@ public static class ApiRoutes
     /// <summary>Not covered by a permission: public, or about the caller's own session.</summary>
     public static readonly IReadOnlyList<string> WithoutPermission =
     [
-        "GET /api/health", "GET /api/status", "GET /api/auth/me", "POST /api/auth/change-password",
+        "GET /api/health", "GET /api/auth/me", "POST /api/auth/change-password",
         "POST /api/auth/login", "POST /api/auth/logout", "POST /api/auth/refresh"
     ];
 }

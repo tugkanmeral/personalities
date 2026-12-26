@@ -52,13 +52,13 @@ public class PersonaRepository
 
     // ================= READS =================
 
-    /// <summary>All personas the caller can see, most recently updated first, with the tenant's memories.</summary>
+    /// <summary>All personas the caller can see, most recently updated first.</summary>
     public async Task<List<PersonaCharacter>> ListVisibleAsync(
-        TenantScope scope, string? label = null, CancellationToken ct = default)
+        TenantScope scope, bool withMemories, string? label = null, CancellationToken ct = default)
     {
         var view = await GetViewAsync(scope, ct);
         var personas = await QueryVisibleAsync(view, label, projection: null, ct);
-        return await PresentAsync(view, personas, withMemories: true, ct);
+        return await PresentAsync(view, personas, withMemories, ct);
     }
 
     /// <summary>Null when the persona does not exist or is not visible; callers must not distinguish the two.</summary>

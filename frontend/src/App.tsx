@@ -34,17 +34,17 @@ import {
 import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from '@shared/client';
 import { canClonePersona, canDeleteFact, canEditPersona } from '@shared/personaAccess';
 import {
-  ArenaAskResponse,
-  ChatMessage,
-  ChatMessagesPageResponse,
-  ChatMessageTurnResponse,
-  ChatSession,
-  ChatTurnError,
   CustomFactor,
   FactorCatalog,
-  PersonaCharacter,
-  PersonaMemoryFact,
   PersonaPackage,
+  PlatformArenaAskResponse as ArenaAskResponse,
+  PlatformChatMessage as ChatMessage,
+  PlatformChatMessagesPageResponse as ChatMessagesPageResponse,
+  PlatformChatMessageTurnResponse as ChatMessageTurnResponse,
+  PlatformChatSession as ChatSession,
+  PlatformChatTurnError as ChatTurnError,
+  PlatformPersonaCharacter as PersonaCharacter,
+  PlatformPersonaMemoryFact as PersonaMemoryFact,
   SystemStatus,
 } from '@shared/types';
 import { PlatformAdminPanel } from './admin/PlatformAdminPanel';

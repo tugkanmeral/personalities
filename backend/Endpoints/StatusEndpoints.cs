@@ -22,11 +22,6 @@ public static class StatusEndpoints
             CancellationToken ct) =>
         {
             var personaCount = await personas.CountVisibleAsync(user.ToScope(), ct);
-            if (!user.Has(Permissions.SystemLlmConfig))
-            {
-                return Results.Ok(new { mongoConnected = mongo.IsReady, personaCount });
-            }
-
             var llm = llmOptions.Value;
             return Results.Ok(new
             {
@@ -40,6 +35,6 @@ public static class StatusEndpoints
                 ollamaDefaultModel = llm.Ollama.DefaultModel,
                 ollamaAvailableModels = await orchestrator.GetLocalOllamaModelsAsync()
             });
-        }).RequireAuthorization();
+        }).RequirePermission(Permissions.SystemLlmConfig);
     }
 }

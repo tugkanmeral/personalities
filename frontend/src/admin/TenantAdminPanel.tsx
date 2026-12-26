@@ -29,8 +29,8 @@ interface PanelProps {
 
 /** Packages and team of the effective tenant. */
 export function TenantAdminPanel({ onPersonasChanged, onNotice }: PanelProps) {
-  const { user, selectedTenant, hasPermission } = useAuth();
-  const workspaceName = selectedTenant?.name ?? user?.tenantName ?? 'your workspace';
+  const { selectedTenant, hasPermission } = useAuth();
+  const workspaceName = selectedTenant?.name ?? 'your workspace';
 
   return (
     <div className="max-w-7xl mx-auto p-6 space-y-6">

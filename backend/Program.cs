@@ -43,6 +43,7 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddPlatformFields();
 builder.Services.AddOpenApi();
 
 // Unreadable request bodies end as a bare status code in every environment (Development would throw and expose
@@ -70,14 +71,15 @@ app.UseAuthorization();
 app.UseMiddleware<TenantContextMiddleware>();
 
 // Every route names its permission; anything without a policy still requires a signed-in user (fallback policy)
-app.MapStatusEndpoints();
-app.MapAuthEndpoints();
-app.MapTenantEndpoints();
-app.MapUserEndpoints();
-app.MapPackageEndpoints();
-app.MapDashboardEndpoints();
-app.MapPersonaEndpoints();
-app.MapArenaEndpoints();
-app.MapChatEndpoints();
+var api = app.MapApi();
+api.MapStatusEndpoints();
+api.MapAuthEndpoints();
+api.MapTenantEndpoints();
+api.MapUserEndpoints();
+api.MapPackageEndpoints();
+api.MapDashboardEndpoints();
+api.MapPersonaEndpoints();
+api.MapArenaEndpoints();
+api.MapChatEndpoints();
 
 app.Run();

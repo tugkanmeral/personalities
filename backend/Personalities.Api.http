@@ -33,11 +33,9 @@ Content-Type: application/json
 GET {{host}}/api/auth/me
 Authorization: Bearer {{token}}
 
-### Status (database and LLM details only for the platform admin)
-GET {{host}}/api/status
-Authorization: Bearer {{token}}
-
 # ================= Personas, chat, arena (all roles) =================
+# Managers and users get fewer fields than the platform admin: no tokens, models, summaries or compiled prompts, and
+# what a persona remembers only from GET /api/personas/{id}.
 
 ### Personas the caller can see; ?label= filters by group or package
 GET {{host}}/api/personas
@@ -123,6 +121,10 @@ Content-Type: application/json
 }
 
 # ================= Platform administration (platform admin only) =================
+
+### Status of the database and the LLM
+GET {{host}}/api/status
+Authorization: Bearer {{token}}
 
 ### Tenants
 GET {{host}}/api/tenants

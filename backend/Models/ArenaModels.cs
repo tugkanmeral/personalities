@@ -50,11 +50,20 @@ public class PersonaAnswerResult
     /// <summary>Character DNA factors that influenced this decision.</summary>
     public List<string> TriggeredFactors { get; set; } = new();
 
+    [PlatformOnly]
     public string ProviderUsed { get; set; } = string.Empty;
+
+    [PlatformOnly]
     public string ModelUsed { get; set; } = string.Empty;
+
+    [PlatformOnly]
     public long DurationMs { get; set; }
+
+    [PlatformOnly]
     public bool IsFallbackSimulation { get; set; }
     public bool HasError { get; set; }
+
+    [PlatformOnly]
     public string? WarningMessage { get; set; }
 }
 
@@ -63,6 +72,7 @@ public class ArenaAskResponse
 {
     [BsonId]
     [BsonRepresentation(BsonType.String)]
+    [PlatformOnly]
     public string SessionId { get; set; } = Guid.NewGuid().ToString("N");
 
     [JsonIgnore]
@@ -71,9 +81,14 @@ public class ArenaAskResponse
     [JsonIgnore]
     public string? OwnerUserId { get; set; }
 
+    [PlatformOnly]
     public string Question { get; set; } = string.Empty;
+
+    [PlatformOnly]
     public List<string> Options { get; set; } = new();
     public List<PersonaAnswerResult> Results { get; set; } = new();
+
+    [PlatformOnly]
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 

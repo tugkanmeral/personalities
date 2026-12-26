@@ -94,7 +94,7 @@ public class PersonaIsolationTests
 
         Assert.Equal(PersonaWriteStatus.NotFound,
             (await Repository.CloneAsync(ManagerScope(b), foreign, default)).Status);
-        Assert.Equal(1, (await _app.ReadAsync(manager, "/api/status")).Number("personaCount"));
+        Assert.Equal(1, (await _app.ReadAsync(_app.God.In(b), "/api/status")).Number("personaCount"));
         Assert.Equal(1, (await _app.ReadAsync(manager, "/api/dashboard/demographics")).Number("totalPersonas"));
 
         // Nothing was changed, stored or sent to the LLM
@@ -138,7 +138,7 @@ public class PersonaIsolationTests
             await AssertHiddenAsync(caller, persona);
         }
 
-        Assert.Equal(0, (await _app.ReadAsync(user, "/api/status")).Number("personaCount"));
+        Assert.Equal(0, (await _app.ReadAsync(_app.God.In(tenant), "/api/status")).Number("personaCount"));
         ApiAssert.Ok(await _app.GetAsync(_app.God, $"/api/personas/{persona}"));
     }
 
@@ -221,7 +221,8 @@ public class PersonaIsolationTests
             });
             ApiAssert.Ok(result);
             Assert.False(result.Json.Flag("isReadOnly"));
-            Assert.Empty(result.Json.Items("memoryFacts"));
+            Assert.False(result.Json.TryGetProperty("memoryFacts", out _));
+            Assert.Empty((await _app.ReadAsync(manager, $"/api/personas/{result.Json.Text("id")}")).Items("memoryFacts"));
             return (await TenancyFixture.StoredAsync(_app.Database.Personas, result.Json.Text("id")))!;
         }
 

@@ -61,25 +61,25 @@ public class PersonaCharacter
     /// <summary>
     /// Persistent cross-session memory vault for this persona (remembered across 1-on-1 and Group Chats).
     /// Stored per tenant in PersonaMemories and filled per request; never part of the persona document, because
-    /// a global persona is shared by all tenants.
+    /// a global persona is shared by all tenants. Null means "not sent", which is not the same as "remembers nothing".
     /// </summary>
     [BsonIgnore]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PersonaMemoryFact> MemoryFacts { get; set; } = new();
 
     /// <summary>
-    /// Synthesized psychological profile derived from raw character factors. Only sent to callers with
-    /// personas:inspect (see PersonaEndpoints).
+    /// Synthesized psychological profile derived from raw character factors.
     /// </summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [PlatformOnly]
     public SynthesizedPsychology SynthesizedProfile { get; set; } = new();
 
     /// <summary>
-    /// Compiled Markdown System Prompt sent to the LLM as the system instruction. Only sent to callers with
-    /// personas:inspect (see PersonaEndpoints).
+    /// Compiled Markdown System Prompt sent to the LLM as the system instruction.
     /// </summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [PlatformOnly]
     public string CompiledSystemPromptMd { get; set; } = string.Empty;
 
+    [PlatformOnly]
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
@@ -221,7 +221,10 @@ public class PersonaMemoryFact
     /// <summary>The user whose chat produced the fact; null when unknown (migrated data).</summary>
     public string? OwnerUserId { get; set; }
 
+    [PlatformOnly]
     public string PersonaId { get; set; } = string.Empty;
+
+    [PlatformOnly]
     public string PersonaName { get; set; } = string.Empty;
     public string Fact { get; set; } = string.Empty;
 
@@ -234,13 +237,16 @@ public class PersonaMemoryFact
     /// <summary>
     /// "1on1" or "group"
     /// </summary>
+    [PlatformOnly]
     public string SourceMode { get; set; } = "1on1";
 
     /// <summary>
     /// Human-readable room and co-participant provenance (e.g., "Group Chat with Maya Lin" or "Private 1-on-1 with User").
     /// </summary>
+    [PlatformOnly]
     public string SourceContextLabel { get; set; } = string.Empty;
 
+    [PlatformOnly]
     public string SourceSessionId { get; set; } = string.Empty;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 }

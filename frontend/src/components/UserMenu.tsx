@@ -1,15 +1,8 @@
 import { useRef, useState } from 'react';
 import { KeyRound, LogOut } from 'lucide-react';
-import { UserRole } from '@shared/types';
 import { useAuth } from '../auth/AuthContext';
 import { ChangePasswordModal } from '../auth/ChangePasswordModal';
 import { useDismiss } from './ui';
-
-const ROLE_LABELS: Record<UserRole, string> = {
-  god: 'Platform Admin',
-  manager: 'Manager',
-  user: 'User',
-};
 
 function initialsOf(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -47,11 +40,10 @@ export function UserMenu() {
           <div className="px-3 py-2 border-b border-slate-800 mb-1 space-y-1">
             <p className="text-sm font-semibold text-slate-100 truncate">{user.displayName}</p>
             <p className="text-xs text-slate-400 truncate">{user.email}</p>
-            <div className="flex items-center gap-2 pt-1">
-              <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">
-                {ROLE_LABELS[user.role] ?? user.role}
+            <div className="flex pt-1">
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                Platform Admin
               </span>
-              {user.tenantName && <span className="text-[11px] text-slate-400 truncate">{user.tenantName}</span>}
             </div>
           </div>
           <button

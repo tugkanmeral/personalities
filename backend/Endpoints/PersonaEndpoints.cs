@@ -18,7 +18,8 @@ public static class PersonaEndpoints
         app.MapGet("/api/personas", async (
             string? label, ICurrentUserContext user, PersonaRepository personas, CancellationToken ct) =>
         {
-            var list = await personas.ListVisibleAsync(user.ToScope(), label, ct);
+            var list = await personas.ListVisibleAsync(
+                user.ToScope(), withMemories: user.Has(Permissions.SystemLlmConfig), label, ct);
             return Results.Ok(list.Select(p => ForCaller(p, user)));
         }).RequirePermission(Permissions.PersonasRead);
 
@@ -26,7 +27,7 @@ public static class PersonaEndpoints
             string id, ICurrentUserContext user, PersonaRepository personas, CancellationToken ct) =>
         {
             var persona = await personas.GetVisibleAsync(user.ToScope(), id, ct);
-            return persona is not null ? Results.Ok(ForCaller(persona, user)) : ApiResults.PersonaNotFound();
+            return persona is not null ? Results.Ok(persona) : ApiResults.PersonaNotFound();
         }).RequirePermission(Permissions.PersonasRead);
 
         app.MapPost("/api/personas", async (
@@ -81,15 +82,14 @@ public static class PersonaEndpoints
     }
 
     /// <summary>
-    /// Every persona in an answer goes through here: how it is compiled is the platform's know-how, so the
-    /// compiled parts are left out for callers without personas:inspect.
+    /// Tenants get memories only from GET /api/personas/{id}. [PlatformOnly] cannot express that, so every other
+    /// persona answer goes through here.
     /// </summary>
     private static PersonaCharacter ForCaller(PersonaCharacter persona, ICurrentUserContext user)
     {
-        if (!user.Has(Permissions.PersonasInspect))
+        if (!user.Has(Permissions.SystemLlmConfig))
         {
-            persona.SynthesizedProfile = null!;
-            persona.CompiledSystemPromptMd = null!;
+            persona.MemoryFacts = null!;
         }
 
         return persona;
