@@ -13,6 +13,14 @@ public class LlmOrchestratorService
     public const int SlidingWindowSize = 8;
     public const int AutoCompactThreshold = 12;
 
+    /// <summary>Set explicitly, so a changed default of the Gemini model does not change arena answers or their cost.</summary>
+    private const string ArenaThinkingLevel = "medium";
+
+    private static readonly JsonSerializerOptions OmitNulls = new()
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
     /// <summary>What callers without system:llm-config are told; the details are only logged.</summary>
     private const string GenericError = "The AI service could not answer. Please try again.";
 
@@ -879,9 +887,11 @@ public class LlmOrchestratorService
         string userPrompt,
         string provider,
         string model,
-        string apiKey)
+        string apiKey,
+        string? thinkingLevel = null)
     {
-        var (text, _, _, _) = await CallRawLlmWithUsageAsync(systemPrompt, userPrompt, provider, model, apiKey);
+        var (text, _, _, _) = await CallRawLlmWithUsageAsync(
+            systemPrompt, userPrompt, provider, model, apiKey, thinkingLevel);
         return text;
     }
 
@@ -890,7 +900,8 @@ public class LlmOrchestratorService
         string userPrompt,
         string provider,
         string model,
-        string apiKey)
+        string apiKey,
+        string? thinkingLevel = null)
     {
         var fallbackPromptTok = EstimateTokens(systemPrompt) + EstimateTokens(userPrompt);
 
@@ -948,6 +959,9 @@ public class LlmOrchestratorService
         {
             var url = BuildGeminiEndpointUrl(model, apiKey);
 
+            // Null leaves the field out of the request: the model then uses its own default
+            var thinkingConfig = thinkingLevel == null ? null : new { thinkingLevel };
+
             object payload;
             if (!string.IsNullOrWhiteSpace(systemPrompt))
             {
@@ -968,7 +982,8 @@ public class LlmOrchestratorService
                     generationConfig = new
                     {
                         temperature = 0.7,
-                        responseMimeType = "application/json"
+                        responseMimeType = "application/json",
+                        thinkingConfig
                     }
                 };
             }
@@ -987,12 +1002,13 @@ public class LlmOrchestratorService
                     generationConfig = new
                     {
                         temperature = 0.4,
-                        responseMimeType = "application/json"
+                        responseMimeType = "application/json",
+                        thinkingConfig
                     }
                 };
             }
 
-            var jsonPayload = JsonSerializer.Serialize(payload);
+            var jsonPayload = JsonSerializer.Serialize(payload, OmitNulls);
             using var req = new HttpRequestMessage(HttpMethod.Post, url)
             {
                 Version = System.Net.HttpVersion.Version11,
@@ -1116,7 +1132,7 @@ public class LlmOrchestratorService
                 optionsSb.AppendLine($"- {opt}");
             }
             optionsSb.AppendLine();
-            optionsSb.AppendLine("Rank these options from your most preferred to least preferred in `preferenceRanking` and explain why based on your identity.");
+            optionsSb.AppendLine("Rank these options from your most preferred to least preferred in `preferenceRanking` and explain why.");
         }
 
         return File.ReadAllText(_arenaPromptTemplatePath)
@@ -1198,7 +1214,8 @@ public class LlmOrchestratorService
         string model,
         string apiKey)
     {
-        var text = await CallRawLlmTextAsync(persona.CompiledSystemPromptMd, userPrompt, "Gemini", model, apiKey);
+        var text = await CallRawLlmTextAsync(
+            persona.CompiledSystemPromptMd, userPrompt, "Gemini", model, apiKey, ArenaThinkingLevel);
         return ParseStructuredLlmOutput(persona, text, "Gemini", model);
     }
 
