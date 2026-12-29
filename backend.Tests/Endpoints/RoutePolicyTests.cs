@@ -33,7 +33,7 @@ public class RoutePolicyTests(TenancyFixture app)
             actual.AddRange(methods.Select(method => $"{method} {path} {string.Join("+", policies)}".TrimEnd()));
         }
 
-        var expected = ApiRoutes.All.Where(r => r.Permission != null).Select(r => $"{r} {r.Permission}")
+        var expected = ApiRoutes.All.Select(r => $"{r} {r.Permission}")
             .Concat(ApiRoutes.WithoutPermission);
         Assert.Equal(expected.Order(StringComparer.Ordinal), actual.Order(StringComparer.Ordinal));
     }
@@ -65,7 +65,7 @@ public class RoutePolicyTests(TenancyFixture app)
         var caller = await app.AddUserAsync(await app.AddTenantAsync(), Roles.User,
             extra: [permission], revoked: [.. Grantable.Where(p => p != permission)]);
 
-        await AssertRoutesAsync(caller.Token, route => route.Permission == null || route.Permission == permission);
+        await AssertRoutesAsync(caller.Token, route => route.Permission == permission);
     }
 
     private async Task AssertRoutesAsync(string? token, Func<ApiRoute, bool> isOpen)

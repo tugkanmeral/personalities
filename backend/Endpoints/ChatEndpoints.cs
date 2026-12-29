@@ -177,7 +177,7 @@ public static class ChatEndpoints
             return saved == ChatSaveResult.Saved
                 ? Results.Ok(ChatRepository.CreatePaginatedSessionView(session, 10))
                 : SessionSaveError(saved);
-        }).RequirePermission(Permissions.ChatUse);
+        }).RequirePermission(Permissions.SystemLlmConfig);
 
         app.MapDelete("/api/chat/sessions/{id}", async (
             string id, ICurrentUserContext user, ChatRepository chats, CancellationToken ct) =>

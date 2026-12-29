@@ -20,6 +20,9 @@ public class ChatIsolationTests
 
     private Task<BsonDocument?> StoredAsync(string id) => TenancyFixture.StoredAsync(_app.Database.Chats, id);
 
+    /// <summary>Only god may ask for a summary; for everybody else the server decides when to make one.</summary>
+    private Task<ApiResult> CompactAsync(Caller god, string id) => _app.PostAsync(god, $"/api/chat/sessions/{id}/compact");
+
     private static string[] MessageTexts(ApiResult session)
     {
         ApiAssert.Ok(session);
@@ -56,14 +59,19 @@ public class ChatIsolationTests
                  })
         {
             var stored = await StoredAsync(foreign);
-            foreach (var request in new Func<string, Task<ApiResult>>[]
-                     {
-                         id => _app.GetAsync(caller, $"/api/chat/sessions/{id}"),
-                         id => _app.GetAsync(caller, $"/api/chat/sessions/{id}/messages"),
-                         id => _app.SayAsync(caller, id, "Hello"),
-                         id => _app.PostAsync(caller, $"/api/chat/sessions/{id}/compact"),
-                         id => _app.DeleteAsync(caller, $"/api/chat/sessions/{id}")
-                     })
+            var requests = new List<Func<string, Task<ApiResult>>>
+            {
+                id => _app.GetAsync(caller, $"/api/chat/sessions/{id}"),
+                id => _app.GetAsync(caller, $"/api/chat/sessions/{id}/messages"),
+                id => _app.SayAsync(caller, id, "Hello"),
+                id => _app.DeleteAsync(caller, $"/api/chat/sessions/{id}")
+            };
+            if (caller.UserId == _app.God.UserId)
+            {
+                requests.Add(id => CompactAsync(caller, id));
+            }
+
+            foreach (var request in requests)
             {
                 var result = await request(foreign);
                 ApiAssert.Error(result, HttpStatusCode.NotFound, "session_not_found");
@@ -95,11 +103,12 @@ public class ChatIsolationTests
             ? LlmStub.Summary("SUMMARY-MARK")
             : LlmStub.Say("REPLY-MARK", fact: "The user keeps FACT-MARK.", confidential: true));
         var chat = await _app.StartChatAsync(owner, [persona], "TITLE-MARK");
-        ApiAssert.Ok(await _app.SayAsync(owner, chat, "MESSAGE-MARK"));
-        ApiAssert.Ok(await _app.SayAsync(owner, chat, "MESSAGE-MARK again"));
-        var compacted = await _app.PostAsync(owner, $"/api/chat/sessions/{chat}/compact");
-        ApiAssert.Ok(compacted);
-        Assert.Equal("SUMMARY-MARK", compacted.Json.Text("rollingSummary"));
+        for (var i = 0; i < 7; i++) // enough for the server to summarize on its own
+        {
+            ApiAssert.Ok(await _app.SayAsync(owner, chat, "MESSAGE-MARK"));
+        }
+
+        Assert.Equal("SUMMARY-MARK", (await StoredAsync(chat))!["RollingSummary"]);
         _app.Llm.Reset();
 
         async Task<string> PromptAsync(Caller caller) =>
@@ -148,6 +157,7 @@ public class ChatIsolationTests
         var (global, own) = (await _app.AddGlobalPersonaAsync(package), await _app.AddPersonaAsync(manager));
         var chat = await _app.StartChatAsync(manager, [global, own]);
         ApiAssert.Ok(await _app.SayAsync(manager, chat, "Hello both"));
+        var gods = await _app.StartChatAsync(_app.God.In(tenant), [global, own]);
 
         await (packageClosed
             ? _app.ClosePackagesAsync(tenant)
@@ -159,7 +169,7 @@ public class ChatIsolationTests
                  {
                      await _app.SayAsync(manager, chat, "Anyone?"),
                      await _app.SayAsync(manager, chat, "Only you", targetPersonaIds: [available]),
-                     await _app.PostAsync(manager, $"/api/chat/sessions/{chat}/compact")
+                     await CompactAsync(_app.God.In(tenant), gods)
                  })
         {
             ApiAssert.Error(result, HttpStatusCode.Conflict, "persona_unavailable");
@@ -180,11 +190,11 @@ public class ChatIsolationTests
     [InlineData(true)]
     public async Task ChatDeletedDuringALlmCall_StaysDeleted(bool compacting)
     {
-        var (user, chat) = await StartOwnChatAsync(messages: 2);
+        var (user, chat) = await StartOwnChatAsync(messages: 2, asGod: compacting);
         var gate = _app.Llm.HoldReplies();
 
         var running = compacting
-            ? _app.PostAsync(user, $"/api/chat/sessions/{chat}/compact")
+            ? CompactAsync(user, chat)
             : _app.SayAsync(user, chat, "Too late");
         await gate.Arrived;
         Assert.Equal(HttpStatusCode.NoContent, (await _app.DeleteAsync(user, $"/api/chat/sessions/{chat}")).Status);
@@ -214,12 +224,12 @@ public class ChatIsolationTests
     [Fact]
     public async Task CompactDuringASend_IsNotOverwritten()
     {
-        var (user, chat) = await StartOwnChatAsync(messages: 2);
+        var (god, chat) = await StartOwnChatAsync(messages: 2, asGod: true);
         var gate = _app.Llm.HoldReplies(when: call => !call.IsCompaction);
 
-        var send = _app.SayAsync(user, chat, "Outdated");
+        var send = _app.SayAsync(god, chat, "Outdated");
         await gate.Arrived;
-        ApiAssert.Ok(await _app.PostAsync(user, $"/api/chat/sessions/{chat}/compact"));
+        ApiAssert.Ok(await CompactAsync(god, chat));
         gate.Release();
 
         ApiAssert.Error(await send, HttpStatusCode.Conflict, "session_conflict");
@@ -255,9 +265,10 @@ public class ChatIsolationTests
         Assert.Equal(2, stored);
     }
 
-    private async Task<(Caller User, string Chat)> StartOwnChatAsync(int messages)
+    private async Task<(Caller User, string Chat)> StartOwnChatAsync(int messages, bool asGod = false)
     {
-        var user = await _app.AddUserAsync(await _app.AddTenantAsync(), Roles.Manager);
+        var tenant = await _app.AddTenantAsync();
+        var user = asGod ? _app.God.In(tenant) : await _app.AddUserAsync(tenant, Roles.Manager);
         var chat = await _app.StartChatAsync(user, [await _app.AddPersonaAsync(user)]);
         for (var i = 0; i < messages; i++)
         {

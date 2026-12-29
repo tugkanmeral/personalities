@@ -10,25 +10,22 @@ import {
   Plus,
   UserPlus,
 } from 'lucide-react';
-import { apiJson, apiVoid, errorText, isAbortError } from '../api/client';
+import { apiJson, apiVoid, errorText, isAbortError } from '@shared/client';
+import { formatDate, KEBAB_CASE, MAX_KEY_LENGTH, plural, toKebabCase } from '@shared/text';
+import { PersonaPackage, Tenant } from '@shared/types';
+import { emailError, hasErrors, passwordError, requiredError } from '@shared/validation';
 import { useAuth } from '../auth/AuthContext';
 import { ErrorBanner, Field, Notice } from '../components/ui';
-import { formatDate, KEBAB_CASE, MAX_KEY_LENGTH, plural, toKebabCase } from '../text';
-import { PersonaPackage, Tenant } from '../types';
 import { PasswordField } from './PasswordField';
 import {
   AdminCard,
   Badge,
   CheckboxField,
-  emailError,
   FormModal,
-  hasErrors,
   IconButton,
   ListStates,
-  passwordError,
   primaryButtonClass,
   RemoteList,
-  requiredError,
   secondaryButtonClass,
   Switch,
   usePendingKeys,

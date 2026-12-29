@@ -24,6 +24,12 @@ public class StorageOutageTests
         }
     }
 
+    private static void AssertUnavailable(ApiResult result)
+    {
+        ApiAssert.Error(result, HttpStatusCode.ServiceUnavailable, "database_unavailable");
+        AssertNoInternals(result.Body);
+    }
+
     [Fact]
     public async Task EveryDataRoute_Gives503_AndRecoversWithoutARestart()
     {
@@ -33,14 +39,15 @@ public class StorageOutageTests
         var persona = await _app.AddPersonaAsync(user);
         var chat = await _app.StartChatAsync(user, [persona]);
 
-        Task<ApiResult> SendAsync(string method, string path, object? body = null) =>
-            client.SendAsync(new HttpMethod(method), path, body, user.Token);
-        ApiAssert.Ok(await SendAsync("GET", "/api/personas")); // the session is now cached, so requests reach the routes
+        Task<ApiResult> SendAsync(string method, string path, object? body = null, Caller? caller = null) =>
+            client.SendAsync(new HttpMethod(method), path, body, (caller ?? user).Token);
+        // The sessions are cached afterwards, so requests reach the routes
+        ApiAssert.Ok(await SendAsync("GET", "/api/personas"));
+        ApiAssert.Ok(await SendAsync("GET", "/api/personas", caller: _app.God));
 
         var database = MongoSwitch.Use(host, MongoSwitch.Unreachable(TimeSpan.FromMilliseconds(100)));
         foreach (var (method, path, body) in new (string, string, object?)[]
                  {
-                     ("GET", "/api/status", null),
                      ("GET", "/api/dashboard/demographics", null),
                      ("GET", "/api/dashboard/token-usage", null),
                      ("GET", "/api/personas", null),
@@ -55,14 +62,14 @@ public class StorageOutageTests
                      ("GET", $"/api/chat/sessions/{chat}", null),
                      ("GET", $"/api/chat/sessions/{chat}/messages", null),
                      ("POST", $"/api/chat/sessions/{chat}/messages", new { content = "Hello" }),
-                     ("POST", $"/api/chat/sessions/{chat}/compact", new { }),
                      ("DELETE", $"/api/chat/sessions/{chat}", null)
                  })
         {
-            var result = await SendAsync(method, path, body);
-            ApiAssert.Error(result, HttpStatusCode.ServiceUnavailable, "database_unavailable");
-            AssertNoInternals(result.Body);
+            AssertUnavailable(await SendAsync(method, path, body));
         }
+
+        AssertUnavailable(await SendAsync("GET", "/api/status", caller: _app.God));
+        AssertUnavailable(await SendAsync("POST", $"/api/chat/sessions/{chat}/compact", new { }, _app.God));
 
         Assert.Empty(_app.Llm.Calls);
 

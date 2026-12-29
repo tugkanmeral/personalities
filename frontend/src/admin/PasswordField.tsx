@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { Copy, Eye, EyeOff, KeyRound } from 'lucide-react';
+import { generatePassword } from '@shared/password';
+import { MIN_PASSWORD_LENGTH } from '@shared/validation';
 import { Field } from '../components/ui';
-import { generatePassword } from './password';
-import { MIN_PASSWORD_LENGTH } from './shared';
 
 interface PasswordFieldProps {
   label: string;

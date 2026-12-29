@@ -31,11 +31,26 @@ import {
   CopyPlus,
   Eye,
 } from 'lucide-react';
+import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from '@shared/client';
+import { canClonePersona, canDeleteFact, canEditPersona } from '@shared/personaAccess';
+import {
+  CustomFactor,
+  FactorCatalog,
+  PersonaPackage,
+  PlatformArenaAskResponse as ArenaAskResponse,
+  PlatformChatMessage as ChatMessage,
+  PlatformChatMessagesPageResponse as ChatMessagesPageResponse,
+  PlatformChatMessageTurnResponse as ChatMessageTurnResponse,
+  PlatformChatSession as ChatSession,
+  PlatformChatTurnError as ChatTurnError,
+  PlatformPersonaCharacter as PersonaCharacter,
+  PlatformPersonaMemoryFact as PersonaMemoryFact,
+  SystemStatus,
+} from '@shared/types';
 import { PlatformAdminPanel } from './admin/PlatformAdminPanel';
 import { FormModal } from './admin/shared';
 import { TenantAdminPanel } from './admin/TenantAdminPanel';
-import { ApiError, apiFetch, apiJson, apiVoid, errorText, isAbortError, isOutcomeUnknown, readApiError } from './api/client';
-import { canClonePersona, canDeleteFact, canEditPersona, defaultTab, TabId, visibleTabs } from './auth/access';
+import { defaultTab, TabId, visibleTabs } from './auth/access';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { AuthSplash, LoginPage } from './auth/LoginPage';
 import { LabelsField } from './components/LabelsField';
@@ -44,20 +59,6 @@ import { TenantSwitcher } from './components/TenantSwitcher';
 import { Notice, NoticeToast } from './components/ui';
 import { UserMenu } from './components/UserMenu';
 import { Dashboard } from './Dashboard';
-import {
-  ArenaAskResponse,
-  ChatMessage,
-  ChatMessagesPageResponse,
-  ChatMessageTurnResponse,
-  ChatSession,
-  ChatTurnError,
-  CustomFactor,
-  FactorCatalog,
-  PersonaCharacter,
-  PersonaMemoryFact,
-  PersonaPackage,
-  SystemStatus,
-} from './types';
 
 const CHAT_MESSAGES_PAGE_SIZE = 10;
 

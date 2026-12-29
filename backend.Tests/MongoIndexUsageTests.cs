@@ -149,13 +149,13 @@ public class MongoIndexUsageTests : IClassFixture<MongoIndexUsageTests.SampleDat
     /// <summary>What the repositories are asked to do, and the indexes each collection may use for it.</summary>
     private Dictionary<string, (Func<Task> Call, string[] Indexes)> Calls => new()
     {
-        ["personas: list"] = (() => _personas.ListVisibleAsync(InTenant),
+        ["personas: list"] = (() => _personas.ListVisibleAsync(InTenant, withMemories: true),
             [PersonasTenantIndex, PersonasScopeLabelsIndex, MemoriesIndex]),
-        ["personas: list by label"] = (() => _personas.ListVisibleAsync(InTenant, Label),
+        ["personas: list by label"] = (() => _personas.ListVisibleAsync(InTenant, withMemories: true, Label),
             [PersonasTenantLabelsIndex, PersonasScopeLabelsIndex, MemoriesIndex]),
-        ["personas: platform list"] = (() => _personas.ListVisibleAsync(Platform),
+        ["personas: platform list"] = (() => _personas.ListVisibleAsync(Platform, withMemories: true),
             [PersonasTenantIndex, PersonasScopeIndex, MemoriesIndex]),
-        ["personas: platform list by label"] = (() => _personas.ListVisibleAsync(Platform, Label),
+        ["personas: platform list by label"] = (() => _personas.ListVisibleAsync(Platform, withMemories: true, Label),
             [PersonasTenantLabelsIndex, PersonasScopeLabelsIndex, MemoriesIndex]),
         ["personas: demographics"] = (() => _personas.GetDemographicRowsAsync(InTenant, default),
             [PersonasTenantIndex, PersonasScopeLabelsIndex]),

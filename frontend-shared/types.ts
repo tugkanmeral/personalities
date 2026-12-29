@@ -1,3 +1,6 @@
+// Where a type exists as X and PlatformX, X is what a tenant gets and PlatformX adds what only platform admins get.
+// The backend tests compare every answer with these types, in both directions.
+
 // ================= AUTH & TENANCY =================
 
 export type UserRole = 'god' | 'manager' | 'user';
@@ -40,6 +43,8 @@ export interface TenantUser {
   displayName: string;
   role: 'manager' | 'user';
   isActive: boolean;
+  extraPermissions: string[];
+  revokedPermissions: string[];
   lastLoginAtUtc: string | null;
   createdAtUtc: string;
 }
@@ -115,15 +120,18 @@ export interface SynthesizedPsychology {
 
 export interface PersonaMemoryFact {
   id: string;
-  personaId?: string;
-  personaName?: string;
   fact: string;
   isConfidential: boolean;
+  createdAtUtc: string;
+  ownerUserId?: string | null;
+}
+
+export interface PlatformPersonaMemoryFact extends PersonaMemoryFact {
+  personaId?: string;
+  personaName?: string;
   sourceMode: '1on1' | 'group' | string;
   sourceContextLabel?: string;
   sourceSessionId: string;
-  createdAtUtc: string;
-  ownerUserId?: string | null;
 }
 
 export interface PersonaCharacter {
@@ -137,15 +145,19 @@ export interface PersonaCharacter {
   bigFive: BigFiveSection;
   valuesAndInterests: ValuesAndInterestsSection;
   customFactors: CustomFactor[];
+  /** Tenants get it only when they ask for a single persona. */
   memoryFacts?: PersonaMemoryFact[];
-  /** This and the compiled prompt are only sent to callers with personas:inspect. */
-  synthesizedProfile?: SynthesizedPsychology;
-  compiledSystemPromptMd?: string;
   scope?: 'global' | 'tenant';
   sourceTemplatePersonaId?: string | null;
   isReadOnly?: boolean;
-  createdAtUtc?: string;
   updatedAtUtc?: string;
+}
+
+export interface PlatformPersonaCharacter extends PersonaCharacter {
+  memoryFacts?: PlatformPersonaMemoryFact[];
+  synthesizedProfile?: SynthesizedPsychology;
+  compiledSystemPromptMd?: string;
+  createdAtUtc?: string;
 }
 
 export interface FactorPresetTemplate {
@@ -180,26 +192,32 @@ export interface PersonaAnswerResult {
   preferenceRanking: string[];
   innerMonologue: string;
   triggeredFactors: string[];
+  hasError?: boolean;
+}
+
+export interface PlatformPersonaAnswerResult extends PersonaAnswerResult {
   providerUsed: string;
   modelUsed: string;
   durationMs: number;
   isFallbackSimulation: boolean;
-  hasError?: boolean;
   warningMessage?: string;
 }
 
 export interface ArenaAskResponse {
+  results: PersonaAnswerResult[];
+}
+
+export interface PlatformArenaAskResponse extends ArenaAskResponse {
   sessionId: string;
   question: string;
   options: string[];
-  results: PersonaAnswerResult[];
+  results: PlatformPersonaAnswerResult[];
   createdAtUtc: string;
 }
 
 export interface SystemStatus {
   mongoConnected: boolean;
   personaCount: number;
-  // Sent only to callers allowed to see infrastructure details.
   databaseName?: string;
   defaultProvider?: string;
   geminiConfigured?: boolean;
@@ -226,6 +244,9 @@ export interface ChatMessage {
   replyToSenderName?: string;
   replyToContentPreview?: string;
   content: string;
+}
+
+export interface PlatformChatMessage extends ChatMessage {
   providerUsed?: string;
   modelUsed?: string;
   durationMs?: number;
@@ -233,7 +254,7 @@ export interface ChatMessage {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
-  extractedMemoryFact?: PersonaMemoryFact;
+  extractedMemoryFact?: PlatformPersonaMemoryFact;
   hasError?: boolean;
   warningMessage?: string;
   createdAtUtc: string;
@@ -255,24 +276,31 @@ export interface ChatSession {
   id: string;
   title: string;
   isGroupChat: boolean;
-  participantPersonaIds: string[];
   participants: ChatParticipant[];
-  rollingSummary: string;
-  summarizedUpToIndex: number;
-  compactionTokensSpent?: number;
-  memoryFacts?: PersonaMemoryFact[];
   messages: ChatMessage[];
-  contextMetrics: ChatContextMetrics;
-  createdAtUtc: string;
   updatedAtUtc: string;
   messagesStartIndex?: number;
   hasMoreMessages?: boolean;
   totalMessagesCount?: number;
 }
 
+export interface PlatformChatSession extends ChatSession {
+  participantPersonaIds: string[];
+  rollingSummary: string;
+  summarizedUpToIndex: number;
+  compactionTokensSpent?: number;
+  memoryFacts?: PlatformPersonaMemoryFact[];
+  messages: PlatformChatMessage[];
+  contextMetrics: ChatContextMetrics;
+  createdAtUtc: string;
+}
+
 export interface ChatTurnError {
   personaId: string;
   personaName: string;
+}
+
+export interface PlatformChatTurnError extends ChatTurnError {
   avatarEmoji: string;
   provider: string;
   model: string;
@@ -282,16 +310,26 @@ export interface ChatTurnError {
 export interface ChatMessageTurnResponse {
   session: ChatSession;
   newMessages: ChatMessage[];
-  newlyLearnedFacts: PersonaMemoryFact[];
   errors?: ChatTurnError[];
 }
 
+export interface PlatformChatMessageTurnResponse extends ChatMessageTurnResponse {
+  session: PlatformChatSession;
+  newMessages: PlatformChatMessage[];
+  newlyLearnedFacts: PlatformPersonaMemoryFact[];
+  errors?: PlatformChatTurnError[];
+}
+
 export interface ChatMessagesPageResponse {
-  sessionId: string;
   messages: ChatMessage[];
   startIndex: number;
   totalCount: number;
   hasMore: boolean;
+}
+
+export interface PlatformChatMessagesPageResponse extends ChatMessagesPageResponse {
+  sessionId: string;
+  messages: PlatformChatMessage[];
 }
 
 // ================= DASHBOARD (served from the backend in-memory cache) =================
@@ -315,9 +353,12 @@ export interface GenderCount {
 
 export interface AgeBucket {
   range: string;
+  count: number;
+}
+
+export interface PlatformAgeBucket extends AgeBucket {
   minAge: number;
   maxAge: number | null;
-  count: number;
   byGender: Record<string, number>;
 }
 
@@ -325,6 +366,9 @@ export interface AgeSummary {
   min: number;
   max: number;
   mean: number;
+}
+
+export interface PlatformAgeSummary extends AgeSummary {
   median: number;
 }
 
@@ -333,10 +377,15 @@ export interface DemographicsDashboard {
   totalPersonas: number;
   filteredPersonas: number;
   availableLabels: LabelCount[];
-  unlabeledCount: number;
   genders: GenderCount[];
   ageBuckets: AgeBucket[];
   ageSummary: AgeSummary | null;
+}
+
+export interface PlatformDemographicsDashboard extends DemographicsDashboard {
+  unlabeledCount: number;
+  ageBuckets: PlatformAgeBucket[];
+  ageSummary: PlatformAgeSummary | null;
   cache: DashboardCacheInfo;
 }
 
@@ -389,12 +438,15 @@ export interface SessionTokenUsage {
 
 export interface TokenUsageDashboard {
   sessionCount: number;
-  groupSessionCount: number;
   messageCount: number;
+  arenaSessionCount: number;
+}
+
+export interface PlatformTokenUsageDashboard extends TokenUsageDashboard {
+  groupSessionCount: number;
   assistantReplyCount: number;
   measuredReplyCount: number;
   estimatedReplyCount: number;
-  arenaSessionCount: number;
   totals: TokenTotals;
   savings: TokenSavingsSummary;
   byModel: ModelTokenUsage[];

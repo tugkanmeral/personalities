@@ -27,6 +27,19 @@ public class LlmAccessTests
         return (role == Roles.God ? _app.God.In(tenant) : await _app.AddUserAsync(tenant, role), persona);
     }
 
+    /// <summary>The value of a field that only god gets; for tenants the field must be missing.</summary>
+    private static void AssertSentToGodOnly(string role, string? expected, JsonElement json, string field)
+    {
+        if (role == Roles.God)
+        {
+            Assert.Equal(expected, json.Text(field));
+        }
+        else
+        {
+            Assert.False(json.TryGetProperty(field, out _), $"{field} was sent to a {role}");
+        }
+    }
+
     // ================= OVERRIDES =================
 
     [Theory]
@@ -58,7 +71,8 @@ public class LlmAccessTests
 
         var arena = await AssertCallsAsync(1, _app.PostAsync(caller, "/api/arena/ask",
             new { personaIds = new[] { persona }, question = "?", provider, model, apiKeyOverride = key }));
-        Assert.Equal(expected.Item2, Assert.Single(arena.Json.Items("results")).Text("modelUsed"));
+        AssertSentToGodOnly(role, expected.Item2, Assert.Single(arena.Json.Items("results")), "modelUsed");
+        Assert.Equal(expected.Item2, (await TenancyFixture.LatestAsync(_app.Database.Arena, caller))["Results"][0]["ModelUsed"]);
 
         var chat = $"/api/chat/sessions/{await _app.StartChatAsync(caller, [persona])}";
         Task<ApiResult> SendAsync() => _app.PostAsync(
@@ -68,15 +82,22 @@ public class LlmAccessTests
         for (var turn = 1; turn <= 6; turn++)
         {
             var sent = await AssertCallsAsync(1, SendAsync());
-            Assert.Equal(expected.Item2, sent.Json.Items("newMessages")[1].Text("modelUsed"));
+            AssertSentToGodOnly(role, expected.Item2, sent.Json.Items("newMessages")[1], "modelUsed");
         }
 
         var automatic = await AssertCallsAsync(2, SendAsync(), compaction: true);
-        Assert.Equal("A summary.", automatic.Json.GetProperty("session").Text("rollingSummary"));
+        AssertSentToGodOnly(role, "A summary.", automatic.Json.GetProperty("session"), "rollingSummary");
 
         await AssertCallsAsync(1, SendAsync());
-        await AssertCallsAsync(1, _app.PostAsync(caller, $"{chat}/compact", new { provider, model, apiKeyOverride = key }), compaction: true);
-        Assert.DoesNotContain(key, (await TenancyFixture.StoredAsync(_app.Database.Chats, chat.Split('/')[^1]))!.ToString());
+        if (role == Roles.God)
+        {
+            await AssertCallsAsync(1, _app.PostAsync(caller, $"{chat}/compact", new { provider, model, apiKeyOverride = key }), compaction: true);
+        }
+
+        var stored = (await TenancyFixture.StoredAsync(_app.Database.Chats, chat.Split('/')[^1]))!;
+        Assert.Equal("A summary.", stored["RollingSummary"]);
+        Assert.All(stored["Messages"].AsBsonArray.Where(m => m["Role"] == "assistant"), m => Assert.Equal(expected.Item2, m["ModelUsed"]));
+        Assert.DoesNotContain(key, stored.ToString());
     }
 
     [Fact]
@@ -109,13 +130,14 @@ public class LlmAccessTests
         ApiAssert.Ok(await _app.SayAsync(caller, chat, "Works"));
         ApiAssert.Ok(await _app.SayAsync(caller, chat, "Works again"));
         var stored = await TenancyFixture.StoredAsync(_app.Database.Chats, chat);
-        _app.Llm.Reply = _ => throw (failure switch
+        Exception reason = failure switch
         {
             "text" => new LlmFailure(500, $"{SecretDetail}: model stub-model on {_app.Llm.BaseUrl}"),
             "json" => new LlmFailure(429,
                 JsonSerializer.Serialize(new { error = new { code = 429, status = "RESOURCE_EXHAUSTED", message = SecretDetail } })),
             _ => new InvalidOperationException()
-        });
+        };
+        _app.Llm.Reply = _ => throw reason;
 
         var arena = await _app.PostAsync(caller, "/api/arena/ask", new { personaIds = new[] { persona }, question = "?" });
         ApiAssert.Ok(arena);
@@ -128,7 +150,7 @@ public class LlmAccessTests
         var error = Assert.Single(turn.Json.Items("errors"));
         Assert.Empty(turn.Json.Items("newMessages"));
 
-        var (storedArena, storedChat) = (await TenancyFixture.StoredAsync(_app.Database.Arena, arena.Json.Text("sessionId")),
+        var (storedArena, storedChat) = (await TenancyFixture.LatestAsync(_app.Database.Arena, caller),
             await TenancyFixture.StoredAsync(_app.Database.Chats, chat));
         Assert.Equal(stored!["Messages"], storedChat!["Messages"]); // the failed turn left no message
         if (role == Roles.God)
@@ -140,19 +162,27 @@ public class LlmAccessTests
             return;
         }
 
-        const string general = "The AI service could not answer. Please try again.";
-        Assert.Equal((general, general), (answer.Text("warningMessage"), error.Text("errorMessage")));
-        Assert.Equal(("", ""), (answer.Text("providerUsed"), answer.Text("modelUsed")));
-        Assert.Equal(("", ""), (error.Text("provider"), error.Text("model")));
+        Assert.All(["warningMessage", "providerUsed", "modelUsed"], field => AssertSentToGodOnly(role, null, answer, field));
+        Assert.Equal(["personaId", "personaName"], error.EnumerateObject().Select(p => p.Name).Order());
         AssertNoDetails(answer.ToString());
         AssertNoDetails(error.ToString());
-        AssertNoDetails(storedArena!.ToString());
+        AssertNoDetails(storedArena.ToString());
+        var storedAnswer = storedArena["Results"][0];
+        Assert.Equal("The AI service could not answer. Please try again.", storedAnswer["WarningMessage"]);
+        Assert.Equal(("", ""), (storedAnswer["ProviderUsed"].AsString, storedAnswer["ModelUsed"].AsString));
 
         // A failed summary falls back to an excerpt of the chat and says nothing about the reason
-        var compacted = await _app.PostAsync(caller, $"/api/chat/sessions/{chat}/compact");
-        ApiAssert.Ok(compacted);
-        Assert.Contains("Works", compacted.Json.Text("rollingSummary"));
-        Assert.DoesNotContain(SecretDetail, compacted.Body);
+        _app.Llm.Reply = call => call.IsCompaction ? throw reason : Task.FromResult(LlmStub.Say("Fine."));
+        for (var i = 3; i <= 7; i++)
+        {
+            var sent = await _app.SayAsync(caller, chat, $"Turn {i}");
+            ApiAssert.Ok(sent);
+            Assert.DoesNotContain(SecretDetail, sent.Body);
+        }
+
+        storedChat = await TenancyFixture.StoredAsync(_app.Database.Chats, chat);
+        Assert.Contains("Works", storedChat!["RollingSummary"].AsString);
+        Assert.DoesNotContain(SecretDetail, storedChat.ToString());
 
         // The operator still finds the reason
         Assert.True(failure == "disconnect" || _app.Host.Logs.AllText.Contains(SecretDetail));
@@ -187,20 +217,6 @@ public class LlmAccessTests
     }
 
     // ================= STATUS AND THE CONFIGURED KEY =================
-
-    [Theory]
-    [InlineData(Roles.User)]
-    [InlineData(Roles.Manager)]
-    public async Task Status_TellsTenantsNothingAboutTheInfrastructure(string role)
-    {
-        var (caller, _) = await ArrangeAsync(role);
-        var requests = _app.Llm.ModelListRequests;
-
-        var status = await _app.ReadAsync(caller, "/api/status");
-
-        Assert.Equal("""{"mongoConnected":true,"personaCount":1}""", status.ToString());
-        Assert.Equal(requests, _app.Llm.ModelListRequests);
-    }
 
     [Fact]
     public async Task Status_GivesGodTheInfrastructure_InEveryTenant()
@@ -254,16 +270,16 @@ public class LlmAccessTests
 
             var call = Assert.Single(_app.Llm.Calls);
             Assert.Equal(used == null ? ("Ollama", "stub-model", null) : ("Gemini", "gemini-stub", used), (call.Provider, call.Model, call.ApiKey));
-            var note = Assert.Single(arena.Json.Items("results")).Text("warningMessage");
-            var stored = await TenancyFixture.StoredAsync(_app.Database.Arena, arena.Json.Text("sessionId"));
+            var answer = Assert.Single(arena.Json.Items("results"));
+            var stored = (await TenancyFixture.LatestAsync(_app.Database.Arena, caller))["Results"][0]["WarningMessage"];
             if (used == null && caller != user)
             {
-                Assert.Contains("not configured", note);
+                Assert.Contains("not configured", answer.Text("warningMessage"));
             }
             else
             {
-                Assert.Null(note);
-                Assert.Equal(BsonNull.Value, stored!["Results"][0]["WarningMessage"]);
+                AssertSentToGodOnly(caller == user ? Roles.User : Roles.God, null, answer, "warningMessage");
+                Assert.Equal(BsonNull.Value, stored);
             }
         }
     }

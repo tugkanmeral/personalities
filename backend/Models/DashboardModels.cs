@@ -79,14 +79,18 @@ public class GenderCount
 public class AgeBucket
 {
     public string Range { get; set; } = string.Empty;
+
+    [PlatformOnly]
     public int MinAge { get; set; }
 
     /// <summary>Inclusive upper bound; null for the open-ended last bucket.</summary>
+    [PlatformOnly]
     public int? MaxAge { get; set; }
 
     public int Count { get; set; }
 
     /// <summary>Count per gender inside this bucket (for stacked bars).</summary>
+    [PlatformOnly]
     public Dictionary<string, int> ByGender { get; set; } = new();
 }
 
@@ -95,6 +99,8 @@ public class AgeSummary
     public int Min { get; set; }
     public int Max { get; set; }
     public double Mean { get; set; }
+
+    [PlatformOnly]
     public double Median { get; set; }
 }
 
@@ -105,10 +111,14 @@ public class DemographicsDashboardResponse
     public int TotalPersonas { get; set; }
     public int FilteredPersonas { get; set; }
     public List<LabelCount> AvailableLabels { get; set; } = new();
+
+    [PlatformOnly]
     public int UnlabeledCount { get; set; }
     public List<GenderCount> Genders { get; set; } = new();
     public List<AgeBucket> AgeBuckets { get; set; } = new();
     public AgeSummary? AgeSummary { get; set; }
+
+    [PlatformOnly]
     public DashboardCacheInfo Cache { get; set; } = new();
 }
 
@@ -189,20 +199,36 @@ public class SessionTokenUsage
 public class TokenUsageDashboardResponse
 {
     public int SessionCount { get; set; }
+
+    [PlatformOnly]
     public int GroupSessionCount { get; set; }
     public int MessageCount { get; set; }
+
+    [PlatformOnly]
     public int AssistantReplyCount { get; set; }
 
     /// <summary>Assistant replies whose token counts came from the provider's usage metadata.</summary>
+    [PlatformOnly]
     public int MeasuredReplyCount { get; set; }
 
     /// <summary>Assistant replies whose token counts were estimated from text length (chars / 4).</summary>
+    [PlatformOnly]
     public int EstimatedReplyCount { get; set; }
 
     public long ArenaSessionCount { get; set; }
+
+    [PlatformOnly]
     public TokenTotals Totals { get; set; } = new();
+
+    [PlatformOnly]
     public TokenSavingsSummary Savings { get; set; } = new();
+
+    [PlatformOnly]
     public List<ModelTokenUsage> ByModel { get; set; } = new();
+
+    [PlatformOnly]
     public List<SessionTokenUsage> Sessions { get; set; } = new();
+
+    [PlatformOnly]
     public DashboardCacheInfo Cache { get; set; } = new();
 }

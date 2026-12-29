@@ -1,23 +1,20 @@
 import { useState } from 'react';
 import { Building2, KeyRound, Package, Pencil, RotateCcw, UserMinus, UserPlus, Users } from 'lucide-react';
-import { ApiError, apiJson, apiVoid, errorText, isAbortError } from '../api/client';
+import { ApiError, apiJson, apiVoid, errorText, isAbortError } from '@shared/client';
+import { formatDate, plural } from '@shared/text';
+import { TenantPackage, TenantUser } from '@shared/types';
+import { emailError, hasErrors, passwordError, requiredError } from '@shared/validation';
 import { useAuth } from '../auth/AuthContext';
 import { Field, Notice } from '../components/ui';
-import { formatDate, plural } from '../text';
-import { TenantPackage, TenantUser } from '../types';
 import { PasswordField } from './PasswordField';
 import {
   AdminCard,
   Badge,
   CheckboxField,
-  emailError,
   FormModal,
-  hasErrors,
   IconButton,
   ListStates,
-  passwordError,
   primaryButtonClass,
-  requiredError,
   SelectField,
   Switch,
   usePendingKeys,
@@ -32,8 +29,8 @@ interface PanelProps {
 
 /** Packages and team of the effective tenant. */
 export function TenantAdminPanel({ onPersonasChanged, onNotice }: PanelProps) {
-  const { user, selectedTenant, hasPermission } = useAuth();
-  const workspaceName = selectedTenant?.name ?? user?.tenantName ?? 'your workspace';
+  const { selectedTenant, hasPermission } = useAuth();
+  const workspaceName = selectedTenant?.name ?? 'your workspace';
 
   return (
     <div className="max-w-7xl mx-auto p-6 space-y-6">

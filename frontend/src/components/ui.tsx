@@ -5,6 +5,8 @@ import { AlertCircle, Brain, CheckCircle2 } from 'lucide-react';
 export interface Notice {
   kind: 'error' | 'success';
   text: string;
+  /** Only the login page shows it. */
+  link?: { href: string; label: string };
   /** The chat it is about; the next message in that chat makes it outdated. */
   chatId?: string;
 }

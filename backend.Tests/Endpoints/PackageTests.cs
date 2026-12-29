@@ -61,7 +61,7 @@ public class PackageTests(TenancyFixture app)
         }
 
         Assert.Equal(2, await DashboardCountAsync(manager));
-        Assert.Equal(2, (await app.ReadAsync(user, "/api/status")).Number("personaCount"));
+        Assert.Equal(2, (await app.ReadAsync(app.God.In(tenant), "/api/status")).Number("personaCount"));
         ApiAssert.Error(await app.PostAsync(manager, $"/api/personas/{persona}/clone"), HttpStatusCode.NotFound, "persona_not_found");
         ApiAssert.Error(await app.PostAsync(user, "/api/arena/ask", new { personaIds = new[] { inKept, persona }, question = "?" }),
             HttpStatusCode.NotFound, "persona_not_found");
@@ -69,7 +69,6 @@ public class PackageTests(TenancyFixture app)
         {
             ApiAssert.Error(await app.SayAsync(user, closed, "Now"), HttpStatusCode.Conflict, "persona_unavailable");
             ApiAssert.Error(await app.SayAsync(user, closed, "Only the other", [inKept]), HttpStatusCode.Conflict, "persona_unavailable");
-            ApiAssert.Error(await app.PostAsync(user, $"/api/chat/sessions/{closed}/compact"), HttpStatusCode.Conflict, "persona_unavailable");
             ApiAssert.Ok(await app.GetAsync(user, $"/api/chat/sessions/{closed}"));
             ApiAssert.Ok(await app.GetAsync(user, $"/api/chat/sessions/{closed}/messages"));
         }

@@ -119,6 +119,10 @@ public sealed class TenancyFixture : IAsyncLifetime
     public static async Task<BsonDocument?> StoredAsync(IMongoCollection<BsonDocument> collection, string id) =>
         await collection.Find(new BsonDocument("_id", id)).FirstOrDefaultAsync();
 
+    /// <summary>The newest chat or arena round of the caller; tenants are not told the id of an arena round.</summary>
+    public static Task<BsonDocument> LatestAsync(IMongoCollection<BsonDocument> collection, Caller caller) =>
+        collection.Find(new BsonDocument("OwnerUserId", caller.UserId)).Sort(new BsonDocument("CreatedAtUtc", -1)).FirstAsync();
+
     // ================= REQUESTS =================
 
     public Task<ApiResult> SendAsync(Caller caller, HttpMethod method, string path, object? body = null) =>

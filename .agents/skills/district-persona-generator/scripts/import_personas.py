@@ -369,7 +369,7 @@ def plan_batch(group, personas, label, update_existing):
         editable = [m for m in matches if not m["isReadOnly"]]
         if len(editable) > 1:
             sys.exit(f"The name '{persona['name']}' belongs to {len(editable)} personas in this group. Nothing was "
-                     "saved. Rename or delete the duplicates in the Persona Studio first.")
+                     "saved. Rename or delete the duplicates in the app first.")
         if matches and not editable:
             print(f"skipped  {persona['name']}: comes with a package and is read-only here")
             continue
@@ -385,7 +385,7 @@ def save_batch(api, plan, label, new_scope):
             saved = api.call("POST", "/api/personas", body)
             print(f"{'updated' if 'id' in body else 'created'}  {saved['id']}  {saved['name']}")
             if label not in saved["labels"] or ("id" not in body and saved["scope"] != new_scope):
-                problem = "it was saved, but not with the expected label or owner. Check it in the Persona Studio."
+                problem = "it was saved, but not with the expected label or owner. Check it in the app."
         except ApiFailure as ex:
             problem = str(ex)
         except NoAnswer as ex:

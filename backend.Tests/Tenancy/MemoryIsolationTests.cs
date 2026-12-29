@@ -24,8 +24,8 @@ public class MemoryIsolationTests
 
     private static TenantScope Scope(string tenantId, string userId = "test-user") => new(tenantId, userId, false, false);
 
-    private async Task<List<PersonaMemoryFact>> FactsAsync(string tenantId, string persona) =>
-        (await Repository.GetForPersonasAsync(Scope(tenantId), [persona], default))[persona].ToList();
+    private async Task<List<PersonaMemoryFact>> FactsAsync(string tenantId, string persona, string userId = "test-user") =>
+        (await Repository.GetForPersonasAsync(Scope(tenantId, userId), [persona], default))[persona].ToList();
 
     [Fact]
     public async Task LearnedFact_IsSharedInTheTenant_AndNowhereElse()
@@ -40,14 +40,23 @@ public class MemoryIsolationTests
         var chat = await _app.StartChatAsync(owner, [persona]);
         var turn = await _app.SayAsync(owner, chat, "I own a falcon");
         ApiAssert.Ok(turn);
-        Assert.Equal(chat, Assert.Single(turn.Json.Items("newlyLearnedFacts")).Text("sourceSessionId"));
+        Assert.False(turn.Json.TryGetProperty("newlyLearnedFacts", out _));
+        Assert.Equal(chat, Assert.Single(await FactsAsync(a, persona, owner.UserId)).SourceSessionId);
 
         foreach (var caller in new[] { owner, await _app.AddUserAsync(a), await _app.AddUserAsync(a, Roles.Manager), _app.God.In(a) })
         {
             var fact = Assert.Single((await _app.ReadAsync(caller, $"/api/personas/{persona}")).Items("memoryFacts"));
             Assert.Equal("The user owns a FALCON.", fact.Text("fact"));
             Assert.Equal(owner.UserId, fact.Text("ownerUserId"));
-            Assert.Equal(caller == owner ? chat : "", fact.Text("sourceSessionId"));
+            if (caller.UserId == _app.God.UserId)
+            {
+                Assert.Equal("", fact.Text("sourceSessionId")); // not even god learns whose chat it was
+            }
+            else
+            {
+                Assert.False(fact.TryGetProperty("sourceSessionId", out _));
+            }
+
             Assert.False(fact.TryGetProperty("tenantId", out _));
         }
 
@@ -61,6 +70,13 @@ public class MemoryIsolationTests
 
         // The shared document must not even show that somebody talked to the persona
         Assert.Equal(document, await TenancyFixture.StoredAsync(_app.Database.Personas, persona));
+
+        // God's own facts say where they come from
+        var gods = await _app.StartChatAsync(_app.God.In(b), [persona]);
+        var learned = await _app.SayAsync(_app.God.In(b), gods, "Me too");
+        ApiAssert.Ok(learned);
+        Assert.Equal(gods, Assert.Single(learned.Json.Items("newlyLearnedFacts")).Text("sourceSessionId"));
+        Assert.Equal(gods, Assert.Single((await _app.ReadAsync(_app.God.In(b), $"/api/personas/{persona}")).Items("memoryFacts")).Text("sourceSessionId"));
 
         // God saves the persona while memories exist
         ApiAssert.Ok(await _app.PostAsync(_app.God, "/api/personas", new { id = persona, name = "Edited", labels = new[] { package } }));

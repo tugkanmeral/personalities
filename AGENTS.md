@@ -56,7 +56,7 @@ Every AI agent working on this repository must strictly adhere to the following 
    - The verified default Gemini model is `gemini-3.5-flash` (tested via `backend.Tests`), and the local Ollama model is `hf.co/inclusionAI/Ling-3.0-tiny-GGUF:Q4_K_M`.
 2. **LLM Connection Tests (`backend.Tests`):**
    - Whenever modifying the LLM orchestrator or endpoint configuration, run `dotnet test backend.Tests` (`GeminiConnectionTests`) to verify connectivity before testing in the UI.
-3. **UI Render & Performance Rules (`frontend/`):**
+3. **UI Render & Performance Rules (`frontend/`, the platform admin app):**
    - The `/api/personas/preview-compile` effect in `App.tsx` must only run when `activeTab === 'studio'` is active, preventing unnecessary background compilation calls or render loops while in the Arena view.
 4. **MongoDB Index-First & Query Discipline (`backend/Repositories/`):**
    - **Reuse Existing Indexes First:** When writing any new MongoDB query (filter, sort, or projection), always check existing indexes first and structure the query (following the ESR — Equality, Sort, Range — rule) to leverage an existing index whenever possible.

@@ -1,8 +1,23 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import * as api from '../api/client';
+import * as api from '@shared/client';
+import { Permission } from '@shared/permissions';
+import { AuthUser, Tenant } from '@shared/types';
 import { Notice } from '../components/ui';
-import { AuthUser, Tenant } from '../types';
-import { Permission } from './permissions';
+import { tenantAppUrl } from './tenantApp';
+
+const TENANT_ACCOUNT_NOTICE: Notice = tenantAppUrl
+  ? {
+      kind: 'error',
+      text: 'This sign-in is for platform admins only. Your workspace has its own app; please sign in there.',
+      link: { href: tenantAppUrl, label: 'Open PersonaLab' },
+    }
+  : {
+      kind: 'error',
+      text: 'This sign-in is for platform admins only. Your workspace has its own app. Ask your PersonaLab contact for its address.',
+    };
+
+/** Tells the other tabs of this app why the session ended; api.logout() only tells them that it did. */
+const refusalChannel = new BroadcastChannel('personalab-admin-refusal');
 
 export type AuthStatus = 'loading' | 'anonymous' | 'authenticated' | 'unavailable';
 
@@ -29,7 +44,7 @@ export interface AuthContextValue {
   tenantsLoading: boolean;
   tenantsError: string | null;
   reloadTenants(): Promise<void>;
-  /** null = platform context (god) or the user's own tenant (everyone else). */
+  /** null = platform context. */
   selectedTenant: SelectedTenant | null;
   selectTenant(t: SelectedTenant | null): void;
   isPlatformContext: boolean;
@@ -70,17 +85,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setSelectedTenant(null);
   }, []);
 
+  /** Every way into the workspace goes through here; tenant accounts belong to the tenant app. */
+  const admit = useCallback(
+    (nextUser: AuthUser) => {
+      if (nextUser.tenantId === null) {
+        applyIdentity(nextUser, 'authenticated', null);
+      } else {
+        applyIdentity(null, 'anonymous', TENANT_ACCOUNT_NOTICE);
+        // Otherwise every reload would find the same cookie again.
+        api.logout();
+        // After logout(), whose own message makes the other tabs show that somebody signed out.
+        refusalChannel.postMessage(null);
+      }
+    },
+    [applyIdentity]
+  );
+
   const restoreSession = useCallback(async () => {
     const seq = ++restoreSeqRef.current;
     setStatus('loading');
     const outcome = await api.refreshSession();
     if (seq !== restoreSeqRef.current) return;
-    if (outcome.kind === 'ok') applyIdentity(outcome.session.user, 'authenticated', null);
+    if (outcome.kind === 'ok') admit(outcome.session.user);
     // Normal on a first visit, so there is no error text.
     else if (outcome.kind === 'rejected') applyIdentity(null, 'anonymous', null);
     else if (outcome.kind === 'unavailable') setStatus('unavailable');
     // 'superseded': the event that replaced the session has already set the state.
-  }, [applyIdentity]);
+  }, [admit, applyIdentity]);
 
   const reloadTenants = useCallback(async () => {
     const seq = ++tenantsSeqRef.current;
@@ -128,7 +159,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             restoreSession();
             break;
           case 'identity-changed':
-            applyIdentity(event.session.user, 'authenticated', null);
+            admit(event.session.user);
             break;
           case 'refreshed':
             setUser(event.session.user);
@@ -140,8 +171,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             break;
         }
       }),
-    [applyIdentity, restoreSession, selectTenant, reloadTenants]
+    [admit, applyIdentity, restoreSession, selectTenant, reloadTenants]
   );
+
+  useEffect(() => {
+    refusalChannel.onmessage = () => setNotice(TENANT_ACCOUNT_NOTICE);
+    return () => {
+      refusalChannel.onmessage = null;
+    };
+  }, []);
 
   useEffect(() => {
     restoreSession();
@@ -159,9 +197,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     async (email: string, password: string) => {
       const session = await api.login(email, password);
-      applyIdentity(session.user, 'authenticated', null);
+      admit(session.user);
     },
-    [applyIdentity]
+    [admit]
   );
 
   const logout = useCallback(async () => {
@@ -210,7 +248,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       selectedTenant: currentTenant,
       selectTenant,
       isPlatformContext: hasPermission('tenants:impersonate') && currentTenant === null,
-      workspaceKey: `${user?.id ?? ''}:${currentTenant?.id ?? user?.tenantId ?? 'platform'}`,
+      workspaceKey: `${user?.id ?? ''}:${currentTenant?.id ?? 'platform'}`,
     }),
     [
       status,
